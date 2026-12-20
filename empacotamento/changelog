@@ -1,0 +1,6 @@
+gurim-store (0.7.9) stable; urgency=medium
+
+  * Refresh catalog screenshots and update open app details when they arrive.
+  * Separate the refreshed image cache from older data.
+
+ -- Gurim OS <contato@gurimos.cloud>  Sun, 20 Dec 2026 14:00:00 -0300

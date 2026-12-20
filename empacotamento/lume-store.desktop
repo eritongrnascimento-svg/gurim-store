@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Gurim Store
+Comment=Explorar, instalar e atualizar aplicativos
+Exec=lume-store %U
+Icon=io.github.eritongrnascimento_svg.LumeStore
+Terminal=false
+Categories=System;PackageManager;
+Keywords=gurim;loja;apps;instalar;flatpak;flathub;apt;software;
+StartupNotify=true
+MimeType=application/vnd.appimage;application/x-iso9660-appimage;application/vnd.debian.binary-package;application/x-rpm;

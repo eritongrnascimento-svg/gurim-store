@@ -1,0 +1,3314 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Lume Store para Linux (no Gurim OS: Gurim Store).
+
+Catálogo de apps com dados do AppStream (nome, descrição, ícone e capturas de
+tela, em português quando disponível), instalando por:
+  * APT, através do PackageKit (pede a senha pelo polkit);
+  * Flatpak (Flathub e outros remotos configurados);
+  * pacotes locais .deb/.rpm (o .rpm convertido pelo alien), e conversão .deb ↔ .rpm.
+"""
+import fnmatch
+import glob
+import hashlib
+import html
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Pango", "1.0")
+gi.require_version("AppStream", "1.0")
+from gi.repository import AppStream, Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango  # noqa: E402
+
+try:
+    gi.require_version("Flatpak", "1.0")
+    from gi.repository import Flatpak  # noqa: E402
+except (ValueError, ImportError):
+    Flatpak = None
+
+try:
+    import apt_pkg   # repositórios sem catálogo AppStream (Mint, terceiros)
+except ImportError:
+    apt_pkg = None
+
+try:
+    gi.require_version("PackageKitGlib", "1.0")
+    from gi.repository import PackageKitGlib as PK  # noqa: E402
+except (ValueError, ImportError):
+    PK = None
+
+VERSAO = "0.7.9"
+APP_ID = "io.github.eritongrnascimento_svg.LumeStore"
+CACHE = os.path.join(GLib.get_user_cache_dir(), "lume-store")
+FLATHUB = "https://dl.flathub.org/repo/flathub.flatpakrepo"
+ARCH = os.uname().machine
+
+
+def os_release():
+    dados = {}
+    for caminho in ("/etc/os-release", "/usr/lib/os-release"):
+        try:
+            with open(caminho, encoding="utf-8") as f:
+                for linha in f:
+                    k, _, v = linha.rstrip("\n").partition("=")
+                    dados[k] = v.strip('"')
+            break
+        except OSError:
+            continue
+    return dados
+
+
+GURIM = os_release().get("ID") == "gurim"
+AP = None   # aparência das janelas do Gurim (cores do Plasma, decoração do sistema)
+if GURIM:
+    sys.path.insert(0, "/usr/lib/gurim")
+    try:
+        import gurim_aparencia as AP
+    except ImportError:
+        AP = None
+# Pacotes do Plasma/KDE (mesmo grupo do Gurim Update): atualizar esses pede simulação e checagem antes
+PLASMA = re.compile(r"^(plasma-|kwin|libkwin|libkf6|kf6-|libplasma|kde|libkde|breeze|sddm|qt6-|libqt6|qml6-|"
+                    r"qml-module|kscreen|libkscreen|powerdevil|systemsettings|kio|libkio|kirigami|libkirigami|"
+                    r"dolphin|konsole|layer-shell-qt|libkdecorations|kdecoration|polkit-kde|"
+                    r"xdg-desktop-portal-kde|milou|kglobalacc|kactivit)")
+NOME = "Gurim Store" if GURIM else "Lume Store"
+ICONE = "gurim-logo" if GURIM else APP_ID
+DESTAQUE, FUNDO = ("#F6B800", "#1F3F8F") if GURIM else ("#8f6cf0", "#2a2160")
+
+CATEGORIAS = [
+    ("Navegadores", "WebBrowser", "web-browser"),
+    ("Jogos", "Game", "applications-games"),
+    ("Escritório", "Office", "applications-office"),
+    ("Imagem e design", "Graphics", "applications-graphics"),
+    ("Áudio e vídeo", "AudioVideo", "applications-multimedia"),
+    ("Comunicação", "Chat", "internet-chat"),
+    ("Desenvolvimento", "Development", "applications-development"),
+    ("Educação", "Education", "applications-science"),
+    ("Utilitários", "Utility", "applications-utilities"),
+    ("Sistema", "System", "applications-system"),
+]
+# Seleção da tela inicial (ids AppStream; o que não existir no catálogo é ignorado)
+SELECAO = [
+    "com.valvesoftware.Steam", "com.obsproject.Studio", "org.gimp.GIMP", "org.kde.krita",
+    "org.inkscape.Inkscape", "org.libreoffice.LibreOffice", "org.onlyoffice.desktopeditors",
+    "org.videolan.VLC", "com.discordapp.Discord", "com.spotify.Client", "net.lutris.Lutris",
+    "com.heroicgameslauncher.hgl", "com.github.wwmm.easyeffects", "org.kde.kdenlive",
+    "org.audacityteam.Audacity", "org.blender.Blender", "com.brave.Browser", "org.mozilla.firefox",
+    "com.github.tchx84.Flatseal", "net.davidotek.pupgui2",
+]
+
+# Motor "vidro fino" (mesmas regras do site do PDV PRO, adaptadas ao GTK): todo texto num card
+# fino de vidro (borda de 1 px, canto de 4 px), títulos fortes, rótulos em mono maiúsculo,
+# item ativo com filete de 2 px. As cores vêm do gurim_motor (/usr/lib/gurim): @m_pagina, @m_texto,
+# @m_destaque... no claro e no escuro, trocando na hora com o sistema. Fora do Gurim (Lume Store
+# em outra distro) valem as cores de reserva abaixo, com os mesmos nomes.
+MARCA_ESCURO, MARCA_AZUL = ("#0A1430", "#1F3F8F") if GURIM else ("#120e2a", "#2a2160")
+M = None
+if GURIM:
+    try:
+        import gurim_motor as M
+    except ImportError:
+        M = None
+RESERVA = {
+    True: dict(m_pagina=f"alpha({MARCA_ESCURO}, 0.88)", m_opaco=MARCA_ESCURO, m_texto="#e8ecf6",
+               m_suave="alpha(#e8ecf6, 0.72)", m_fraco="alpha(#e8ecf6, 0.50)", m_card="alpha(white, 0.045)",
+               m_card2="alpha(white, 0.08)", m_linha="alpha(white, 0.09)", m_linha2="alpha(white, 0.18)",
+               m_campo="alpha(white, 0.06)", m_destaque=DESTAQUE, m_sobre_destaque="#0c1a42", m_marca=DESTAQUE,
+               m_ok="#7fe7b8", m_aviso="#ffd46b", m_perigo="#ff9b9b", m_registro="alpha(black, 0.25)",
+               m_registro_texto="#cfd6e6"),
+    False: dict(m_pagina="alpha(#f3f4f8, 0.92)", m_opaco="#f3f4f8", m_texto="#0c1a42",
+                m_suave="alpha(#0c1a42, 0.72)", m_fraco="alpha(#0c1a42, 0.52)", m_card="alpha(white, 0.70)",
+                m_card2="alpha(white, 0.92)", m_linha="alpha(#0c1a42, 0.11)", m_linha2="alpha(#0c1a42, 0.22)",
+                m_campo="alpha(white, 0.85)", m_destaque=FUNDO, m_sobre_destaque="white", m_marca="#d99f00",
+                m_ok="#1d7a4f", m_aviso="#8a5d00", m_perigo="#c0392b", m_registro="alpha(#0c1a42, 0.05)",
+                m_registro_texto="#1c2a4f"),
+}
+
+
+def css_reserva(escuro):
+    return "".join(f"@define-color {k} {v};\n" for k, v in RESERVA[escuro].items())
+
+
+CSS_LOJA = f"""
+.loja {{ background-color: @m_pagina; color: @m_texto; }}
+.loja.opaco {{ background-color: @m_opaco; }}
+.loja headerbar {{ background: transparent; border: none; box-shadow: none; min-height: 42px; }}
+.loja.opaco headerbar {{ background-color: @m_opaco; background-image: none; }}
+.loja headerbar, .loja headerbar label {{ color: @m_texto; }}
+.loja scrolledwindow, .loja viewport, .loja stack {{ background: transparent; }}
+.loja .dim-label {{ color: @m_suave; opacity: 1; }}
+
+/* barra de abas: texto pequeno, sem pílula, ativo com filete de 2 px na cor de destaque */
+.loja stackswitcher button {{ background: none; border: none; box-shadow: none; border-radius: 0;
+    color: @m_suave; padding: 6px 12px; border-bottom: 2px solid transparent; }}
+.loja stackswitcher button label {{ color: @m_suave; }}
+.loja stackswitcher button:hover label, .loja stackswitcher button:checked label {{ color: @m_texto; }}
+.loja stackswitcher button:checked {{ border-bottom-color: @m_destaque; }}
+
+/* cards finos */
+.cartao, .categoria, .linha-app, .bloco {{ background-image: none; background-color: @m_card;
+    border: 1px solid @m_linha; border-radius: 4px; box-shadow: none; color: @m_texto; }}
+.cartao {{ padding: 12px; margin: 3px 0 0 0; transition: all 160ms ease; }}
+.cartao:hover, .categoria:hover {{ background-color: alpha(@m_destaque, 0.08); border-color: alpha(@m_destaque, 0.55);
+    margin: 0 0 3px 0; }}
+.categoria {{ padding: 10px 14px; transition: all 160ms ease; }}
+.categoria label {{ font-family: "JetBrains Mono", monospace; font-size: 8.5pt; letter-spacing: 1px; color: @m_texto; }}
+.linha-app {{ padding: 8px 12px; }}
+.bloco {{ padding: 14px 16px; }}
+
+/* abertura: card destaque com filete de 2 px no topo (sempre azul da marca, nos dois temas) */
+.hero {{ background-image: linear-gradient(120deg, alpha({MARCA_AZUL}, 0.95), alpha({MARCA_ESCURO}, 0.95));
+    border: 1px solid alpha({DESTAQUE}, 0.45); border-top: 2px solid {DESTAQUE}; border-radius: 4px;
+    padding: 26px 28px; }}
+.hero label {{ color: white; }}
+.eyebrow {{ font-family: "JetBrains Mono", monospace; font-size: 8.5pt; letter-spacing: 3px; color: @m_fraco; }}
+.hero .eyebrow {{ color: {DESTAQUE}; }}
+.titulo-hero {{ font-family: "Inter Display", Inter, sans-serif; font-size: 28pt; font-weight: 800; letter-spacing: -0.5px; }}
+.titulo-secao {{ font-family: "Inter Display", Inter, sans-serif; font-size: 15pt; font-weight: 800; color: @m_texto; }}
+.numero {{ font-family: "Inter Display", Inter, sans-serif; font-size: 18pt; font-weight: 800; font-feature-settings: "tnum"; }}
+
+/* selos e rótulos: mono maiúsculo e espaçado */
+.mono {{ font-family: "JetBrains Mono", monospace; font-size: 9pt; }}
+.selo, .versao {{ font-family: "JetBrains Mono", monospace; font-size: 7.5pt; letter-spacing: 1px;
+    border-radius: 3px; padding: 1px 6px; border: 1px solid @m_linha2; background-color: transparent; color: @m_suave; }}
+.selo.instalado {{ border-color: alpha(@m_ok, 0.7); color: @m_ok; }}
+.versao.atualizavel {{ border-color: @m_destaque; color: @m_destaque; }}
+.nome-app {{ font-family: "Inter Display", Inter, sans-serif; font-size: 22pt; font-weight: 800; color: @m_texto; }}
+
+/* botões: contornado e transparente; o principal é sólido na cor de destaque */
+.loja button {{ border-radius: 4px; }}
+.loja button.suggested-action {{ background-image: none; background-color: @m_destaque; color: @m_sobre_destaque;
+    border: 1px solid @m_destaque; font-weight: 700; box-shadow: none; }}
+.loja button.suggested-action label {{ color: @m_sobre_destaque; }}
+.loja button.suggested-action:hover {{ background-color: shade(@m_destaque, 1.1); }}
+.hero button.suggested-action {{ background-color: {DESTAQUE}; border-color: {DESTAQUE}; }}
+.hero button.suggested-action label {{ color: #0c1a42; }}
+.loja button.destructive-action {{ background-image: none; background-color: transparent; color: @m_perigo;
+    border: 1px solid alpha(@m_perigo, 0.55); box-shadow: none; }}
+.loja button.destructive-action label {{ color: @m_perigo; }}
+.loja entry {{ background-image: none; background-color: @m_campo; color: @m_texto; border: 1px solid @m_linha; border-radius: 4px; }}
+.loja entry:focus {{ border-color: @m_destaque; box-shadow: inset 0 0 0 1px @m_destaque; }}
+.loja button:focus {{ outline-color: @m_destaque; }}
+
+/* barra de ação: 0–100%, na cor de destaque, terminando no amarelo da marca */
+.barra-acao {{ padding: 10px 16px 12px; background-color: @m_card2; border-top: 1px solid @m_linha; }}
+.barra-acao progressbar trough {{ min-height: 8px; border-radius: 4px; border: none; background-color: @m_linha; }}
+.barra-acao progressbar progress {{ min-height: 8px; border-radius: 4px; border: none;
+    background-image: linear-gradient(90deg, @m_destaque, @m_marca); }}
+.pct {{ font-family: "JetBrains Mono", monospace; font-weight: 700; font-feature-settings: "tnum"; }}
+
+/* classificação (estrelas) */
+.nota {{ color: @m_aviso; font-size: 8.5pt; }}
+.hero .nota {{ color: #F6C445; font-size: 10pt; }}
+
+/* banner com slides: setas e pontos */
+.slide {{ padding: 26px 56px; }}
+.loja button.seta {{ border-radius: 99px; min-width: 34px; min-height: 34px; padding: 0;
+    background-color: alpha(black, 0.28); color: white; border: 1px solid alpha(white, 0.25); }}
+.loja button.seta:hover {{ background-color: alpha(black, 0.45); }}
+.loja button.ponto {{ min-width: 8px; min-height: 8px; padding: 0; border-radius: 99px; border: none;
+    background-image: none; background-color: @m_linha2; }}
+.loja button.ponto.ativo {{ background-color: @m_destaque; min-width: 22px; }}
+
+/* popup de sugestões da pesquisa (janela à parte) e menu */
+.loja-sugestoes, .loja-sugestoes frame, .loja-sugestoes frame > border {{ background-color: @m_opaco;
+    border-color: @m_linha2; border-radius: 4px; }}
+.loja-sugestoes scrolledwindow, .loja-sugestoes viewport {{ background-color: @m_opaco; }}
+.loja-sugestoes treeview.view {{ background-color: @m_opaco; color: @m_texto; padding: 2px 6px; }}
+.loja-sugestoes treeview.view:hover {{ background-color: alpha(@m_destaque, 0.10); }}
+.loja-sugestoes treeview.view:selected {{ background-color: alpha(@m_destaque, 0.22); color: @m_texto; }}
+.loja popover, .loja popover.background {{ background-color: @m_opaco; color: @m_texto; border: 1px solid @m_linha2;
+    border-radius: 4px; box-shadow: none; }}
+.loja popover modelbutton {{ color: @m_texto; border-radius: 3px; }}
+.loja popover modelbutton:hover {{ background-color: alpha(@m_destaque, 0.12); }}
+
+/* botão e página de Log */
+.loja button.tem-erro {{ color: @m_perigo; border-color: alpha(@m_perigo, 0.6); }}
+.loja button.tem-erro label {{ color: @m_perigo; }}
+.log textview, .log textview text {{ background-color: @m_registro; color: @m_registro_texto; }}
+"""
+
+# Pacotes que seguram a área de trabalho: a loja não remove nada que leve um deles junto
+CRITICOS = {"plasma-desktop", "plasma-workspace", "kwin-wayland", "kwin-x11", "sddm", "network-manager",
+            "systemd", "apt", "dpkg", "packagekit", "sudo", "linux-generic", "grub-common",
+            "pipewire", "wireplumber", "dolphin", "konsole", "systemsettings", "lume-store", "flatpak"}
+
+
+# Repositórios sem AppStream (Mint e terceiros): o que conta como app
+NAO_APP = re.compile(r"(^(lib|gir1\.2-|python3?-|fonts?-|linux-|firmware|mint-|oem-|syslinux-|grub2?-|xapp-|"
+                     r"nemo-|caja-|muffin|cinnamon|mate-|xfce4-.*-plugin|ubiquity|glade2script)|"
+                     r"-(dev|dbg|doc|data|common|l10n|dbgsym|plugins?|themes?|icons?|backgrounds?|sounds?|meta|"
+                     r"base|core|helper|daemon|debconf|environment|examples|applet|agent|greeter|geckodriver)$|"
+                     r"-locale-|-i18n|-l10n-)")
+DEP_GRAFICA = re.compile(r"^(libgtk-?[34]|libgtk-3-0|libgtk-4-1|libqt[56]|libqt6|qt6-|qml6?-|libkf[56]|"
+                         r"gir1\.2-(gtk|xapp|adw|webkit)|libadwaita|libxapp|libnss3$|libwebkit|libsdl[23]|"
+                         r"python3-pyqt|python3-gi$|electron)")
+SECOES_APP = {"web", "mail", "graphics", "video", "sound", "games"}
+SECOES_NAO_APP = {"libs", "libdevel", "debug", "doc", "introspection", "oldlibs", "python", "localization",
+                  "fonts", "kernel", "metapackages", "translations", "x11-themes"}
+# Ferramentas do Mint/Cinnamon que não servem no Gurim (KDE) ou que o Gurim já substitui
+OCULTOS = {"live-installer", "slick-greeter", "xdg-desktop-portal-xapp", "gtk-3-examples", "mintmenu",
+           "mintupdate", "mintwelcome", "mintdesktop", "mintsources", "mintdrivers", "mintupgrade",
+           "mintinstall", "mintreport", "mintsysadm", "mintlocale", "mintnanny", "aptkit", "superlight",
+           "network-manager-applet", "nvidia-prime-applet", "xfce4-power-manager", "xfdesktop4",
+           "gnome-system-tools", "touchegg", "unfold", "xenity", "captain", "fingwit", "velocitty",
+           "lume-store", "d-feet", "mintchat", "nm-connection-editor", "gnome-online-accounts-gtk"}
+NOMES = {"hypnotix": "Hypnotix", "warpinator": "Warpinator", "timeshift": "Timeshift", "xviewer": "Xviewer",
+         "xreader": "Xreader", "xed": "Xed", "pix": "Pix", "sticky": "Sticky Notes", "bulky": "Bulky",
+         "thingy": "Thingy", "webapp-manager": "Web Apps", "mintstick": "Gravador de pendrive",
+         "mintbackup": "Backup", "mintupload": "Upload", "transmission-gtk": "Transmission",
+         "transmission-qt": "Transmission (Qt)", "sublime-text": "Sublime Text", "sublime-merge": "Sublime Merge",
+         "spotify-client": "Spotify", "chromium": "Chromium", "firefox": "Firefox", "thunderbird": "Thunderbird",
+         "redshift-gtk": "Redshift", "blueman": "Blueman", "boot-repair": "Boot-Repair", "dropbox": "Dropbox",
+         "onboard": "Onboard", "glade": "Glade", "gnome-terminal": "GNOME Terminal", "nemo": "Nemo",
+         "caja": "Caja", "thunar": "Thunar", "claude-desktop": "Claude", "google-chrome-stable": "Google Chrome",
+         "brave-browser": "Brave", "code": "Visual Studio Code", "microsoft-edge-stable": "Microsoft Edge",
+         "opera-stable": "Opera", "gurim-pdf": "Gurim PDF", "vivaldi-stable": "Vivaldi", "anydesk": "AnyDesk", "teamviewer": "TeamViewer"}
+
+
+def categoria_da_secao(pacote, secao):
+    if secao == "web":
+        return "WebBrowser" if re.search(r"firefox|chrom|brave|browser|edge|opera|vivaldi", pacote) else "Network"
+    return {"mail": "Office", "graphics": "Graphics", "video": "AudioVideo", "sound": "AudioVideo",
+            "games": "Game", "devel": "Development", "editors": "Development", "admin": "System",
+            "education": "Education", "science": "Education", "net": "Network", "text": "Office"
+            }.get(secao, "Utility")
+
+
+# =========================================================================== dados
+class Fonte:
+    """Uma origem de um app (APT ou Flatpak), vinda do índice enxuto em cache de disco: só o que a
+    lista, a pesquisa e os cartões usam. O componente AppStream completo (descrição, capturas,
+    licença, versões) é lido só quando alguém abre a página do app (propriedade `componente`)."""
+    __slots__ = ("tipo", "id", "pacote", "remoto", "icone_local", "sintetico", "nome", "resumo", "origem",
+                 "categorias", "palavras", "icone_arquivo", "icone_stock", "icones_remotos", "descricao",
+                 "_comp")
+
+    def __init__(self, tipo, id, pacote="", remoto="", icone_local="", sintetico=False, nome="", resumo="",
+                 origem="", categorias=(), palavras="", icone_arquivo="", icone_stock="", icones_remotos=(),
+                 descricao=""):
+        self.tipo, self.id, self.pacote, self.remoto = tipo, id, pacote, remoto
+        self.icone_local, self.sintetico, self.nome, self.resumo = icone_local, sintetico, nome, resumo
+        self.origem, self.categorias, self.palavras = origem, tuple(categorias), palavras
+        self.icone_arquivo, self.icone_stock = icone_arquivo, icone_stock
+        self.icones_remotos = tuple(tuple(r) for r in icones_remotos)
+        self.descricao = descricao
+        self._comp = None
+
+    @property
+    def app_id(self):
+        return self.id.removesuffix(".desktop")
+
+    @property
+    def componente(self):
+        if self._comp is None:
+            self._comp = componente_completo(self)
+        return self._comp
+
+    def linha(self):
+        """Forma gravada no índice (JSON)."""
+        return {k: getattr(self, k) for k in self.__slots__ if k != "_comp" and getattr(self, k)}
+
+
+_POOL = {"pool": None}
+_POOL_TRAVA = threading.Lock()
+
+
+def esquecer_pool():
+    with _POOL_TRAVA:
+        _POOL["pool"] = None
+
+
+def componente_completo(fonte):
+    """Componente AppStream inteiro de uma fonte. O Pool do AppStream 1.x lê o cache binário (xmlb,
+    mapeado do disco) e monta só os componentes pedidos: barato, ao contrário de listar todos."""
+    if not fonte.sintetico:
+        with _POOL_TRAVA:
+            pool = _POOL["pool"]
+            if pool is None:
+                pool = _POOL["pool"] = AppStream.Pool()
+                try:
+                    pool.load(None)
+                except GLib.Error:
+                    pass
+            achados = lista_de(pool.get_components_by_id(fonte.id))
+        for c in achados:
+            if fonte.tipo == "apt" and c.get_pkgname() == fonte.pacote:
+                return c
+            b = c.get_bundle(AppStream.BundleKind.FLATPAK)
+            if fonte.tipo == "flatpak" and b and b.get_id() == fonte.pacote:
+                return c
+        for c in achados:
+            if fonte.tipo == "flatpak" and c.get_bundle(AppStream.BundleKind.FLATPAK):
+                return c
+            if fonte.tipo == "apt" and c.get_pkgname():
+                return c
+    # Montado a partir do índice: apps de repositório sem AppStream, ou componente não achado
+    c = AppStream.Component.new()
+    c.set_kind(AppStream.ComponentKind.DESKTOP_APP)
+    c.set_id(fonte.id)
+    c.set_name(fonte.nome, None)
+    c.set_summary(fonte.resumo, None)
+    if fonte.descricao:
+        c.set_description(f"<p>{html.escape(fonte.descricao)}</p>", None)
+    if fonte.tipo == "apt":
+        c.set_pkgnames([fonte.pacote])
+    c.set_origin(fonte.origem)
+    for cat in fonte.categorias:
+        c.add_category(cat)
+    return c
+
+
+@dataclass
+class App:
+    chave: str
+    nome: str
+    resumo: str
+    fontes: dict = field(default_factory=dict)
+
+    @property
+    def principal(self):
+        # APT primeiro: integra melhor ao sistema; Flatpak quando é a única opção
+        return self.fontes.get("apt") or self.fontes.get("flatpak")
+
+
+def versao_legivel(v):
+    """4:25.12.3-0ubuntu1 → 25.12.3-0ubuntu1 (a época do Debian não diz nada ao usuário)."""
+    return re.sub(r"^\d+:", "", v or "")
+
+
+def origem_legivel(fonte):
+    """Pacote do sistema · Ubuntu / · Linux Mint / · site do terceiro; Flatpak · remoto."""
+    if fonte.tipo != "apt":
+        return f"Flatpak · {fonte.remoto}"
+    o = (fonte.origem or "").lower()
+    if do_gurim_os(fonte):
+        return "Gurim OS · repositório gurim-apt"
+    if "linuxmint" in o:
+        return "Pacote do sistema · Linux Mint"
+    if not o or o.startswith("ubuntu") or "ubuntu.com" in o or o == "os":
+        return "Pacote do sistema · Ubuntu"
+    return f"Pacote do sistema · {o}"
+
+
+# Pacotes cujo ícone não tem o nome do pacote (a loja guarda o nome antigo, da Lume Store)
+ICONES_PACOTE = {"gurim-store": APP_ID, "lume-store": APP_ID,
+                 "gurim-effects": "io.github.gurim.Effects"}
+RESUMOS_GURIM = {"gurim-store": "Loja de apps do Gurim OS: pacotes do sistema, Flatpak e AppImage"}
+# Repositório dos apps do Gurim OS (gurim-apt, no GitHub Pages)
+SITE_GURIM = "eritongrnascimento-svg.github.io"
+
+
+URL_CAPTURAS_GURIM = f"https://{SITE_GURIM}/gurim-apt/capturas"
+CAPTURAS_GURIM = os.path.join(CACHE, "capturas-gurim-v2.json")
+
+
+def baixar_indice_capturas_gurim(ao_atualizar=None):
+    """Atualiza o índice das capturas em segundo plano e notifica a janela ao terminar."""
+    try:
+        if time.time() - os.path.getmtime(CAPTURAS_GURIM) < 3600:
+            return
+    except OSError:
+        pass
+    try:
+        pedido = urllib.request.Request(f"{URL_CAPTURAS_GURIM}/indice.json",
+                                        headers={"User-Agent": f"LumeStore/{VERSAO}"})
+        with urllib.request.urlopen(pedido, timeout=10) as r:
+            dados = json.loads(r.read(200_000).decode("utf-8"))
+        if isinstance(dados, dict):
+            os.makedirs(CACHE, exist_ok=True)
+            with open(CAPTURAS_GURIM + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(dados, f)
+            os.replace(CAPTURAS_GURIM + ".tmp", CAPTURAS_GURIM)
+            if ao_atualizar:
+                GLib.idle_add(ao_atualizar)
+    except (OSError, ValueError):
+        pass
+
+
+def capturas_gurim(pacote):
+    try:
+        with open(CAPTURAS_GURIM, encoding="utf-8") as f:
+            nomes = json.load(f).get(pacote) or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [f"{URL_CAPTURAS_GURIM}/{pacote}/{urllib.parse.quote(n)}" for n in nomes
+            if isinstance(n, str) and "/" not in n]
+
+
+def do_gurim_os(fonte):
+    """App feito pelo Gurim OS: pacote gurim-* (do gurim-apt ou já vindo na ISO)."""
+    return (bool(fonte) and fonte.tipo == "apt" and fonte.pacote.startswith("gurim-")
+            and not pacote_suporte_gurim(fonte.pacote))
+
+
+def pacote_suporte_gurim(pacote):
+    """Pacotes internos do sistema que acompanham apps, mas não são aplicativos da loja."""
+    return pacote == "gurim-archive-keyring" or pacote.startswith("gurim-recovery-imagem-")
+
+
+def chave_de(cid):
+    return cid.lower().removesuffix(".desktop")
+
+
+def lista_de(res):
+    if res is None:
+        return []
+    return list(res.as_array() if hasattr(res, "as_array") else res)
+
+
+def texto_descricao(markup):
+    """Converte a descrição do AppStream (<p>, <ul><li>) em texto simples."""
+    if not markup:
+        return ""
+    t = re.sub(r"\s+", " ", markup)
+    t = re.sub(r"<li>\s*", "\n  •  ", t)
+    t = re.sub(r"</p>\s*", "\n\n", t)
+    t = re.sub(r"</?(ul|ol)>\s*", "\n", t)
+    t = re.sub(r"<[^>]+>", "", t)
+    t = html.unescape(t)
+    return re.sub(r"\n{3,}", "\n\n", t).strip()
+
+
+# =========================================================================== log
+class Registro:
+    """Log da loja em tempo real: memória + ~/.cache/lume-store/lume-store.log.
+    A página Log assina as linhas novas; cada linha leva um nível para o destaque."""
+    ERRO = re.compile(r"(^E:|\berro|\berror|\bfail|\bfalh|não foi possível|\bcannot|\bunable|denied|"
+                      r"continuam sem atualizar)", re.I)
+    AVISO = re.compile(r"(^W:|\baviso|\bwarn|faseamento|phasing|deferred|held back|cancelad)", re.I)
+    OK = re.compile(r"(^Setting up|^Configurando|conclu[íi]d|\bsucesso|\bpronto\b)", re.I)
+
+    def __init__(self):
+        os.makedirs(CACHE, exist_ok=True)
+        self.arquivo = os.path.join(CACHE, "lume-store.log")
+        self.linhas = []
+        self.ouvintes = []
+        self.trava = threading.Lock()
+        try:   # o arquivo não cresce sem limite: guarda uma geração antiga
+            if os.path.getsize(self.arquivo) > 2_000_000:
+                os.replace(self.arquivo, self.arquivo + ".1")
+        except OSError:
+            pass
+
+    def nivel(self, texto):
+        if self.ERRO.search(texto):
+            return "erro"
+        if self.AVISO.search(texto):
+            return "aviso"
+        return "ok" if self.OK.search(texto) else ""
+
+    def __call__(self, texto, nivel=None):
+        hora = time.strftime("%H:%M:%S")
+        for linha in str(texto).splitlines():
+            linha = linha.rstrip()
+            if not linha.strip():
+                continue
+            item = (hora, self.nivel(linha) if nivel is None else nivel, linha)
+            with self.trava:
+                self.linhas.append(item)
+                del self.linhas[:-5000]
+                ouvintes = list(self.ouvintes)
+                try:
+                    with open(self.arquivo, "a", encoding="utf-8") as f:
+                        f.write(f"{hora} {(item[1] or '-').upper():5} {linha}\n")
+                except OSError:
+                    pass
+            for ouvinte in ouvintes:
+                GLib.idle_add(ouvinte, item)
+
+
+REGISTRO = Registro()
+
+
+def executar(*args):
+    REGISTRO("$ " + " ".join(args), "cmd")
+    r = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace",
+                       env={**os.environ, "NO_COLOR": "1"})
+    REGISTRO(r.stdout or "")
+    REGISTRO(r.stderr or "")
+    if r.returncode:
+        linhas = (r.stderr or r.stdout).strip().splitlines()
+        REGISTRO(f"{args[0]} terminou com erro (código {r.returncode})", "erro")
+        raise RuntimeError(linhas[-1] if linhas else f"falha em {args[0]}")
+    return r.stdout
+
+
+def capturas_de(componente):
+    """URLs das capturas de tela (a imagem mais próxima de 900 px de largura de cada uma)."""
+    urls = []
+    for s in lista_de(componente.get_screenshots_all()):
+        imgs = [i for i in lista_de(s.get_images()) if i.get_url()]
+        if imgs:
+            urls.append(min(imgs, key=lambda i: abs((i.get_width() or 0) - 900)).get_url())
+    return urls
+
+
+# =========================================================================== classificação
+class Notas:
+    """Classificação dos apps: média das avaliações do ODRS (as mesmas do GNOME Software e do
+    Discover). Sem avaliações, uma nota estimada pelos downloads do Flathub (escala log:
+    1 mil ≈ 3, 100 mil ≈ 4,3, 1 milhão ou mais = 5). Tudo fica em cache por um dia."""
+    ODRS = "https://odrs.gnome.org/1.0/reviews/api/ratings"
+    STATS = "https://flathub.org/api/v2/stats/"
+    DIA = 86400
+
+    def __init__(self):
+        self.pasta = os.path.join(CACHE, "notas")
+        os.makedirs(self.pasta, exist_ok=True)
+        self.odrs = None
+        self.trava = threading.Lock()
+        self.memoria = {}
+        self.fila = ThreadPoolExecutor(max_workers=4)
+
+    def _json(self, url, arquivo):
+        caminho = os.path.join(self.pasta, arquivo)
+        try:
+            if time.time() - os.path.getmtime(caminho) < self.DIA:
+                with open(caminho, encoding="utf-8") as f:
+                    return json.load(f)
+        except (OSError, ValueError):
+            pass
+        try:
+            pedido = urllib.request.Request(url, headers={"User-Agent": f"LumeStore/{VERSAO}"})
+            with urllib.request.urlopen(pedido, timeout=20) as r:
+                dados = json.load(r)
+        except Exception:   # sem rede: usa o cache vencido, se houver
+            try:
+                with open(caminho, encoding="utf-8") as f:
+                    return json.load(f)
+            except (OSError, ValueError):
+                return None
+        try:
+            with open(caminho + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(dados, f)
+            os.replace(caminho + ".tmp", caminho)
+        except OSError:
+            pass
+        return dados
+
+    @staticmethod
+    def _num(n):
+        if n >= 1_000_000:
+            return f"{n / 1_000_000:.1f}".replace(".", ",").removesuffix(",0") + " mi"
+        return f"{n / 1000:.0f} mil" if n >= 1000 else str(n)
+
+    @staticmethod
+    def estrelas(valor):
+        cheias = max(0, min(5, int(round(valor))))
+        return "★" * cheias + "☆" * (5 - cheias)
+
+    def nota(self, app_id, tem_flatpak):
+        """(nota 1–5, texto) ou None. Usa a rede: chamar fora da thread da interface."""
+        if app_id in self.memoria:
+            return self.memoria[app_id]
+        with self.trava:
+            if self.odrs is None:
+                self.odrs = self._json(self.ODRS, "odrs.json") or {}
+        base = app_id.removesuffix(".desktop")
+        res = None
+        for chave in (base, base + ".desktop", base.lower(), base.lower() + ".desktop"):
+            d = self.odrs.get(chave)
+            if isinstance(d, dict):
+                votos = [int(d.get(f"star{i}", 0) or 0) for i in range(1, 6)]
+                total = sum(votos)
+                if total >= 3:
+                    media = sum((i + 1) * v for i, v in enumerate(votos)) / total
+                    res = (media, f"{media:.1f}".replace(".", ",") + f" · {self._num(total)} avaliações")
+                break
+        if res is None and tem_flatpak:
+            st = self._json(self.STATS + urllib.parse.quote(base),
+                            "fh-" + hashlib.md5(base.encode()).hexdigest() + ".json")
+            n = st.get("installs_total") if isinstance(st, dict) else None
+            if isinstance(n, int) and n > 0:
+                est = max(1.0, min(5.0, 1 + math.log10(n) * 4 / 6))
+                res = (est, f"{est:.1f}".replace(".", ",") + f" · {self._num(n)} downloads (nota estimada)")
+        self.memoria[app_id] = res
+        return res
+
+    def depois(self, app_id, tem_flatpak, callback):
+        def tarefa():
+            try:
+                r = self.nota(app_id, tem_flatpak)
+            except Exception:
+                r = None
+            GLib.idle_add(callback, r)
+        self.fila.submit(tarefa)
+
+
+INDICE = os.path.join(CACHE, "indice.json")
+INDICE_VERSAO = 1
+FLATPAK_INSTALACOES = ("/var/lib/flatpak", os.path.expanduser("~/.local/share/flatpak"))
+
+
+def _mtime(caminho):
+    try:
+        return int(os.stat(caminho).st_mtime)
+    except OSError:
+        return 0
+
+
+def assinatura_catalogo():
+    """Muda quando o catálogo do sistema, a lista de pacotes do apt ou o catálogo de um remoto
+    Flatpak muda (ou o idioma): aí o índice é montado de novo."""
+    partes = [VERSAO, str(INDICE_VERSAO), os.environ.get("LANG", ""), os.environ.get("LANGUAGE", "")]
+    for c in ("/var/lib/swcatalog", "/var/lib/swcatalog/yaml", "/var/lib/swcatalog/icons", "/var/lib/app-info/yaml",
+              "/var/lib/apt/lists", "/etc/apt/sources.list.d", "/etc/apt/sources.list"):
+        partes.append(f"{c}={_mtime(c)}")
+    for inst in FLATPAK_INSTALACOES:
+        base = os.path.join(inst, "appstream")
+        if os.path.isdir(base):
+            for remoto in sorted(os.listdir(base)):
+                ativo = os.path.join(base, remoto, ARCH, "active")
+                partes.append(f"{inst}:{remoto}={_mtime(os.path.realpath(ativo))}")
+    return "|".join(partes)
+
+
+def _fonte_de(c, tipo, pacote, remoto="", icone_local=""):
+    """Fonte enxuta a partir de um componente AppStream (só o idioma em uso, com o inglês de reserva)."""
+    arquivo, stock, remotos = "", "", []
+    for i in c.get_icons() or []:
+        k = i.get_kind()
+        if k == AppStream.IconKind.STOCK:
+            stock = stock or i.get_name()
+        elif k in (AppStream.IconKind.LOCAL, AppStream.IconKind.CACHED):
+            if not arquivo and i.get_filename() and os.path.exists(i.get_filename()):
+                arquivo = i.get_filename()
+        elif k == AppStream.IconKind.REMOTE and i.get_url():
+            remotos.append((i.get_width() or 0, i.get_url()))
+    return Fonte(tipo, c.get_id(), pacote, remoto, icone_local, nome=c.get_name() or "",
+                 resumo=c.get_summary() or "", origem=c.get_origin() or "",
+                 categorias=list(c.get_categories() or []), palavras=" ".join(c.get_keywords() or []).casefold(),
+                 icone_arquivo=arquivo, icone_stock=stock, icones_remotos=remotos)
+
+
+def montar_indice():
+    """Lê o catálogo inteiro (AppStream do sistema, índice do apt, catálogos Flatpak), grava o índice
+    enxuto em ~/.cache/lume-store/indice.json e devolve as linhas. Pesado (centenas de MB): a loja
+    roda isto num processo à parte (lume-store --indexar), que devolve a memória ao terminar."""
+    assinatura = assinatura_catalogo()
+    fontes = []
+    pool = AppStream.Pool()
+    pool.load(None)
+    tipos = (AppStream.ComponentKind.DESKTOP_APP, AppStream.ComponentKind.CONSOLE_APP)
+    for c in lista_de(pool.get_components()):
+        if (c.get_kind() in tipos and c.get_pkgname()
+                and not pacote_suporte_gurim(c.get_pkgname())):
+            fontes.append(_fonte_de(c, "apt", c.get_pkgname()))
+    del pool
+    try:
+        _repositorios_sem_catalogo(fontes)
+    except Exception as e:  # nunca derruba a loja: só deixa de mostrar esses apps
+        print("lume-store: repositórios sem AppStream:", e, file=sys.stderr)
+    _catalogos_flatpak(fontes)
+    linhas = [f.linha() for f in fontes]
+    os.makedirs(CACHE, exist_ok=True)
+    with open(INDICE + ".tmp", "w", encoding="utf-8") as f:
+        json.dump({"assinatura": assinatura, "fontes": linhas}, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(INDICE + ".tmp", INDICE)
+    return linhas
+
+
+def _repositorios_sem_catalogo(fontes):
+    """Só o Ubuntu publica o catálogo AppStream (DEP-11). Os apps do repositório do Mint
+    (Firefox, Thunderbird, Warpinator, Hypnotix, Timeshift...) e de repositórios de terceiros
+    (navegadores, editores, Spotify...) ficavam invisíveis. Aqui eles entram pelo índice do
+    apt: pacotes com interface gráfica (pelas dependências ou pela seção)."""
+    if apt_pkg is None:
+        return
+    com_catalogo = set()
+    for pasta in ("/var/lib/swcatalog/yaml", "/var/lib/app-info/yaml"):
+        if os.path.isdir(pasta):
+            com_catalogo |= {n.split("_")[0] for n in os.listdir(pasta)}
+    ja = {f.pacote for f in fontes if f.tipo == "apt"}
+    apt_pkg.init()
+    cache = apt_pkg.Cache(None)
+    dep = apt_pkg.DepCache(cache)
+    registros = apt_pkg.PackageRecords(cache)
+    arquitetura = apt_pkg.get_architectures()[0]
+    for p in cache.packages:
+        gurim = (p.name.startswith("gurim-") and not p.name.endswith(("-biblia", "-dados"))
+                 and not pacote_suporte_gurim(p.name))
+        if p.name in ja or p.name in OCULTOS or (NAO_APP.search(p.name) and not gurim):
+            continue
+        v = dep.get_candidate_ver(p)
+        if not v or p.architecture not in (arquitetura, "all"):
+            continue
+        arquivos = [pf for pf, _ in v.file_list if pf.site]
+        sites = {pf.site for pf in arquivos}
+        if gurim and not sites:   # instalado de um .deb mais novo que o do repositório: segue sendo do Gurim
+            sites = {SITE_GURIM}
+        if not sites or sites & com_catalogo:
+            continue
+        secao = (v.section or "").split("/")[-1]
+        if secao in SECOES_NAO_APP and not gurim:
+            continue
+        deps = [grupo[0].target_pkg.name for grupo in v.depends_list.get("Depends", [])]
+        if not gurim and secao not in SECOES_APP and not any(DEP_GRAFICA.match(n) for n in deps):
+            continue
+        resumo, descricao = p.name, ""
+        try:
+            d = v.translated_description
+            registros.lookup(d.file_list[0])
+            linhas = registros.long_desc.splitlines()
+            resumo = linhas[0].strip() if linhas else p.name
+            descricao = " ".join(l.strip() for l in linhas[1:] if l.strip() != ".")
+        except Exception:
+            pass
+        nome = NOMES.get(p.name) or p.name.replace("-", " ").title()
+        if gurim:   # "Gurim Fotos — visualizador…" → "Visualizador…" (o nome já está no cartão)
+            resumo = RESUMOS_GURIM.get(p.name) or re.sub(r"^gurim[\w ]*?\s+[—-]\s+", "", resumo, flags=re.I)
+        fontes.append(Fonte("apt", p.name, p.name, sintetico=True,
+                            nome=nome,
+                            resumo=resumo[:1].upper() + resumo[1:], origem=sorted(sites)[0],
+                            categorias=[categoria_da_secao(p.name, secao)], icone_stock=ICONES_PACOTE.get(p.name, p.name),
+                            descricao=descricao))
+
+
+def _catalogos_flatpak(fontes):
+    for instalacao in FLATPAK_INSTALACOES:
+        base = os.path.join(instalacao, "appstream")
+        if not os.path.isdir(base):
+            continue
+        for remoto in sorted(os.listdir(base)):
+            pasta = os.path.join(base, remoto, ARCH, "active")
+            xml = next((os.path.join(pasta, n) for n in ("appstream.xml.gz", "appstream.xml")
+                        if os.path.exists(os.path.join(pasta, n))), None)
+            if not xml:
+                continue
+            meta = AppStream.Metadata()
+            meta.set_format_style(AppStream.FormatStyle.CATALOG)
+            try:
+                meta.parse_file(Gio.File.new_for_path(xml), AppStream.FormatKind.XML)
+            except GLib.Error:
+                continue
+            for c in lista_de(meta.get_components()):
+                if c.get_kind() != AppStream.ComponentKind.DESKTOP_APP:
+                    continue
+                b = c.get_bundle(AppStream.BundleKind.FLATPAK)
+                ref = b.get_id() if b else f"app/{c.get_id()}/{ARCH}/stable"
+                icone = ""
+                for tamanho in ("128x128", "64x64"):
+                    p = os.path.join(pasta, "icons", tamanho, c.get_id() + ".png")
+                    if os.path.exists(p):
+                        icone = p
+                        break
+                fontes.append(_fonte_de(c, "flatpak", ref, remoto, icone))
+            del meta
+
+
+class Catalogo:
+    """Junta os apps do APT (catálogo do sistema) e dos remotos Flatpak, a partir do índice enxuto."""
+
+    def __init__(self):
+        self.apps = {}
+        self.instalados_apt = set()
+        self.instalados_flatpak = set()
+        self.remotos = []
+
+    # ------------------------------------------------------------ carga
+    def carregar(self):
+        esquecer_pool()
+        apps = {}
+        for linha in self._linhas_do_indice():
+            try:
+                self._adicionar(apps, Fonte(**linha))
+            except TypeError:
+                continue
+        self.apps = apps
+        self.remotos = []
+        if shutil.which("flatpak"):
+            r = subprocess.run(["flatpak", "remotes", "--columns=name"], capture_output=True, text=True)
+            self.remotos = [n.strip() for n in r.stdout.splitlines() if n.strip()]
+        self.atualizar_instalados()
+
+    @staticmethod
+    def _ler_indice(assinatura):
+        try:
+            with open(INDICE, encoding="utf-8") as f:
+                dados = json.load(f)
+        except (OSError, ValueError):
+            return None
+        if assinatura is not None and dados.get("assinatura") != assinatura:
+            return None
+        return dados.get("fontes")
+
+    def _linhas_do_indice(self):
+        linhas = self._ler_indice(assinatura_catalogo())
+        if linhas is not None:
+            return linhas
+        try:   # montar num processo à parte: a memória da montagem volta inteira ao sistema
+            subprocess.run([sys.executable, os.path.abspath(__file__), "--indexar"], stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=900, check=True)
+            linhas = self._ler_indice(None)
+            if linhas is not None:
+                return linhas
+        except Exception as e:
+            print("lume-store: índice em processo à parte falhou:", e, file=sys.stderr)
+        return montar_indice()
+
+    @staticmethod
+    def _adicionar(apps, fonte):
+        chave = chave_de(fonte.id)
+        app = apps.get(chave)
+        if not app:
+            app = apps[chave] = App(chave, fonte.nome or chave, fonte.resumo or "")
+        app.fontes.setdefault(fonte.tipo, fonte)
+
+    def atualizar_instalados(self):
+        saida = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Abbrev}${Package}\n"],
+                               capture_output=True, text=True).stdout
+        self.instalados_apt = {l[3:].split(":")[0] for l in saida.splitlines() if l.startswith("ii")}
+        self.versoes_apt = {}
+        saida = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Abbrev}\t${Package}\t${Version}\n"],
+                               capture_output=True, text=True).stdout
+        for l in saida.splitlines():
+            partes = l.split("\t")
+            if len(partes) == 3 and partes[0].startswith("ii"):
+                self.versoes_apt[partes[1].split(":")[0]] = partes[2]
+        self.instalados_flatpak = set()
+        self.flatpaks = []   # [(app_id, nome, versão, instalação, origem)]
+        if shutil.which("flatpak"):
+            r = subprocess.run(["flatpak", "list", "--app",
+                                "--columns=application,name,version,installation,origin"],
+                               capture_output=True, text=True)
+            for l in r.stdout.splitlines():
+                partes = (l.split("\t") + [""] * 5)[:5]
+                if partes[0].strip():
+                    self.flatpaks.append(tuple(p.strip() for p in partes))
+            self.instalados_flatpak = {f[0].lower() for f in self.flatpaks}
+
+    def versao_instalada(self, fonte):
+        if fonte.tipo == "apt":
+            return self.versoes_apt.get(fonte.pacote, "")
+        for f in self.flatpaks:
+            if f[0].lower() == fonte.app_id.lower():
+                return f[2]
+        return ""
+
+    def apps_do_sistema(self):
+        """Tudo que aparece no menu e veio de um pacote — inclusive .deb baixados fora da loja,
+        que não têm página no catálogo. [(pacote, nome, ícone, versão, App|None)]"""
+        arquivos = []
+        for pasta in ("/usr/share/applications", "/usr/local/share/applications"):
+            if os.path.isdir(pasta):
+                arquivos += [os.path.join(pasta, n) for n in os.listdir(pasta) if n.endswith(".desktop")]
+        if not arquivos:
+            return []
+        r = subprocess.run(["dpkg-query", "-S", *arquivos], capture_output=True, text=True)
+        dono = {}
+        for l in r.stdout.splitlines():
+            pacotes, _, caminho = l.partition(": ")
+            if "," not in pacotes:
+                dono[caminho.strip()] = pacotes.split(":")[0].strip()
+        por_pacote = {}
+        for caminho, pacote in dono.items():
+            try:
+                info = Gio.DesktopAppInfo.new_from_filename(caminho)
+            except TypeError:
+                info = None
+            if not info or info.get_nodisplay() or not info.should_show() or pacote in CRITICOS:
+                continue
+            if pacote not in por_pacote:
+                icone = info.get_icon().to_string() if info.get_icon() else "application-x-executable"
+                app = self.apps.get(chave_de(os.path.basename(caminho)))
+                por_pacote[pacote] = (pacote, info.get_display_name(), icone,
+                                      self.versoes_apt.get(pacote, ""), app)
+        return sorted(por_pacote.values(), key=lambda x: x[1].casefold())
+
+    # ------------------------------------------------------------ consultas
+    def instalado(self, app, tipo=None):
+        for t, f in app.fontes.items():
+            if tipo and t != tipo:
+                continue
+            if t == "apt" and f.pacote in self.instalados_apt:
+                return t
+            if t == "flatpak" and f.app_id.lower() in self.instalados_flatpak:
+                return t
+        return None
+
+    def pesquisar(self, termo):
+        termo = termo.casefold().strip()
+        if not termo:
+            return []
+        pontuados = []
+        for app in self.apps.values():
+            nome = app.nome.casefold()
+            if termo in nome:
+                pontos = 0 if nome == termo else 1 if nome.startswith(termo) else 2
+            elif termo in app.resumo.casefold() or termo in app.chave:
+                pontos = 3
+            else:
+                if not any(termo in f.palavras for f in app.fontes.values()):
+                    continue
+                pontos = 4
+            pontuados.append((pontos, nome, app))
+        pontuados.sort(key=lambda x: (x[0], x[1]))
+        return [a for _, _, a in pontuados[:200]]
+
+    def por_categoria(self, categoria):
+        r = [a for a in self.apps.values()
+             if any(categoria in f.categorias for f in a.fontes.values())]
+        return sorted(r, key=lambda a: a.nome.casefold())
+
+    def selecao(self):
+        return [self.apps[chave_de(i)] for i in SELECAO if chave_de(i) in self.apps]
+
+    def instalados(self):
+        return sorted((a for a in self.apps.values() if self.instalado(a)), key=lambda a: a.nome.casefold())
+
+
+# =========================================================================== ações
+class Acoes:
+    """Instalar/remover/atualizar. Tudo roda fora da thread da interface."""
+
+    def __init__(self):
+        self.pk = PK.Client() if PK else None
+
+    @staticmethod
+    def bit(*enums):
+        v = 0
+        for e in enums:
+            v |= 1 << int(e)
+        return v
+
+    @staticmethod
+    def callback(progresso):
+        ultimo = {"status": None, "pacote": None}
+
+        def cb(prog, tipo, *_):
+            if progresso and tipo == PK.ProgressType.PERCENTAGE:
+                pct = prog.get_property("percentage")
+                if 0 <= pct <= 100:
+                    progresso(pct / 100)
+            elif tipo == PK.ProgressType.STATUS:
+                st = prog.get_property("status")
+                if st != ultimo["status"]:
+                    ultimo["status"] = st
+                    try:
+                        REGISTRO("PackageKit: " + PK.status_enum_to_string(st))
+                    except (AttributeError, TypeError):
+                        pass
+            elif tipo == PK.ProgressType.PACKAGE_ID:
+                pid = prog.get_property("package-id") or ""
+                if pid and pid != ultimo["pacote"]:
+                    ultimo["pacote"] = pid
+                    partes = (pid.split(";") + ["", ""])[:2]
+                    REGISTRO(f"  {partes[0]} {partes[1]}")
+        return cb
+
+    @staticmethod
+    def verificar(res):
+        erro = res.get_error_code() if res else None
+        if erro:
+            REGISTRO("PackageKit: " + (erro.get_details() or "erro"), "erro")
+            raise RuntimeError(erro.get_details())
+        return res
+
+    def _exigir_pk(self):
+        if not self.pk:
+            raise RuntimeError("PackageKit indisponível neste sistema.")
+
+    def _resolver(self, nome, instalado):
+        # Para remover não filtra arquitetura: pacotes "all" e :i386 também precisam sair
+        filtro = self.bit(PK.FilterEnum.INSTALLED) if instalado else \
+            self.bit(PK.FilterEnum.NOT_INSTALLED, PK.FilterEnum.ARCH)
+        res = self.verificar(self.pk.resolve(filtro, [nome], None, lambda *a: None, None))
+        ids = [p.get_id() for p in res.get_package_array()]
+        if not ids:
+            raise RuntimeError(f"Pacote “{nome}” não encontrado nos repositórios.")
+        return ids[:1]
+
+    def instalar(self, fonte, progresso=None):
+        REGISTRO(f"Instalar {fonte.pacote} ({'APT' if fonte.tipo == 'apt' else 'Flatpak'})", "cmd")
+        if fonte.tipo == "apt":
+            self._exigir_pk()
+            ids = self._resolver(fonte.pacote, instalado=False)
+            self.verificar(self.pk.install_packages(self.bit(PK.TransactionFlagEnum.ONLY_TRUSTED),
+                                                    ids, None, self.callback(progresso), None))
+        elif Flatpak:
+            self._flatpak(lambda t: t.add_install(fonte.remoto, fonte.pacote, None),
+                          Flatpak.Installation.new_system(None), progresso)
+        else:
+            executar("flatpak", "install", "--system", "--noninteractive", "-y", fonte.remoto, fonte.pacote)
+
+    # ---------------- Flatpak com progresso real (0–100%, somando runtimes e o app)
+    @staticmethod
+    def _flatpak(preparar, instalacao, progresso):
+        t = Flatpak.Transaction.new_for_installation(instalacao, None)
+        t.connect("add-new-remote", lambda *a: False)
+        t.connect("ready", lambda *a: True)
+        t.connect("choose-remote-for-ref", lambda *a: 0)   # runtimes: primeiro remoto que tiver
+        erros = []
+
+        def erro_op(_t, _op, err, _det):
+            erros.append(err.message if hasattr(err, "message") else str(err))
+            REGISTRO("Flatpak: " + erros[-1], "erro")
+            return False   # interrompe
+
+        t.connect("operation-error", erro_op)
+        feitas = [0]
+
+        def nova_op(trans, op, prog):
+            try:
+                tipo = Flatpak.transaction_operation_type_to_string(op.get_operation_type())
+            except (AttributeError, TypeError):
+                tipo = "operação"
+            REGISTRO(f"Flatpak: {tipo} {op.get_ref()}")
+            total = max(len(trans.get_operations()), 1)
+            base = feitas[0]
+            prog.set_update_frequency(150)
+            if progresso:
+                prog.connect("changed", lambda p: progresso(min((base + p.get_progress() / 100) / total, 1)))
+
+        t.connect("new-operation", nova_op)
+        def op_feita(_t, op, *_a):
+            feitas[0] += 1
+            REGISTRO(f"Flatpak: {op.get_ref()} concluído", "ok")
+
+        t.connect("operation-done", op_feita)
+        preparar(t)
+        try:
+            t.run(None)
+        except GLib.Error as e:
+            raise RuntimeError(erros[-1] if erros else e.message) from None
+        if progresso:
+            progresso(1.0)
+
+    @staticmethod
+    def _ref_instalada(app_id):
+        """(instalação, ref completo) de um app Flatpak instalado, no sistema ou no usuário."""
+        for inst in (Flatpak.Installation.new_system(None), Flatpak.Installation.new_user(None)):
+            for ref in inst.list_installed_refs_by_kind(Flatpak.RefKind.APP, None):
+                if ref.get_name().lower() == app_id.lower():
+                    return inst, ref.format_ref()
+        raise RuntimeError(f"{app_id} não está instalado.")
+
+    def remover_flatpak(self, app_id, progresso=None):
+        if Flatpak:
+            inst, ref = self._ref_instalada(app_id)
+            self._flatpak(lambda t: t.add_uninstall(ref), inst, progresso)
+            return
+        try:
+            executar("flatpak", "uninstall", "--system", "--noninteractive", "-y", app_id)
+        except RuntimeError:
+            executar("flatpak", "uninstall", "--user", "--noninteractive", "-y", app_id)
+
+    def remover_pacote(self, pacote, progresso=None):
+        self._exigir_pk()
+        ids = self._resolver(pacote, instalado=True)
+        # autoremove=True leva junto só as dependências que ficaram sem uso
+        self.verificar(self.pk.remove_packages(self.bit(PK.TransactionFlagEnum.NONE),
+                                               ids, True, True, None, self.callback(progresso), None))
+
+    def remover(self, fonte, progresso=None):
+        if fonte.tipo == "apt":
+            self.remover_pacote(fonte.pacote, progresso)
+        else:
+            self.remover_flatpak(fonte.app_id, progresso)
+
+    @staticmethod
+    def simular_remocao(pacote):
+        """Pacotes que sairiam junto (apt-get -s não precisa de root). Recusa se levar o desktop."""
+        r = subprocess.run(["apt-get", "-s", "-q", "remove", pacote], capture_output=True, text=True,
+                           env={**os.environ, "LC_ALL": "C"})
+        sairiam = re.findall(r"^Remv (\S+)", r.stdout, re.M)
+        sairiam = [p.split(":")[0] for p in sairiam]
+        criticos = sorted(set(sairiam) & CRITICOS)
+        return sairiam, criticos
+
+    # ---------------- pacotes baixados (.deb/.rpm)
+    @staticmethod
+    def _apt_com_progresso(cmd, progresso):
+        """Roda (via pkexec) um apt-get com Status-Fd e converte pmstatus/dlstatus em 0–100%."""
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                                env={**os.environ, "LC_ALL": "C.UTF-8", "DEBIAN_FRONTEND": "noninteractive"})
+        REGISTRO("$ " + " ".join(cmd), "cmd")
+        ultimas, fase = [], ""
+        for linha in proc.stdout:   # stderr junto: sem risco de travar com o pipe cheio
+            m = re.match(r"^(pm|dl)status:[^:]*:([0-9.]+):(.*)", linha)
+            if m:
+                if m.group(3).strip() != fase:
+                    fase = m.group(3).strip()
+                    REGISTRO(fase)
+                if progresso:
+                    pct = float(m.group(2))
+                    # download ocupa 0–30%, instalação 30–100%
+                    progresso((pct * 0.3 if m.group(1) == "dl" else 30 + pct * 0.7) / 100)
+            elif linha.strip():
+                REGISTRO(linha.strip())
+                ultimas = (ultimas + [linha.strip()])[-6:]
+        erro = "\n".join(ultimas)
+        if proc.wait() == 126 or proc.returncode == 127:
+            raise RuntimeError("Instalação cancelada (senha não confirmada).")
+        if proc.returncode:
+            linhas = [l for l in erro.splitlines() if l.strip()]
+            msg = next((l for l in reversed(linhas) if l.startswith("E:")), linhas[-1] if linhas else "")
+            raise RuntimeError(msg.removeprefix("E: ") or "o apt não conseguiu instalar o pacote")
+        if progresso:
+            progresso(1.0)
+
+    def instalar_arquivo(self, caminho, progresso=None, antiga=False):
+        """Instala um .deb (ou .rpm convertido pelo alien) baixado da internet.
+
+        O PackageKit recusa arquivo local quando se pede "somente confiáveis" — e pacote
+        baixado nunca é assinado. Aqui o próprio apt instala o arquivo e resolve as
+        dependências pelos repositórios. Segurança (roda como root):
+        - voltar para uma versão mais antiga só com antiga=True, depois do aviso na tela
+          (versão antiga pode ter falha já corrigida); sem isso o apt recusa;
+        - --no-remove: o apt nunca remove outros pacotes para instalar este;
+        - o .rpm é convertido SEM os scripts de instalação (o alien não leva os scripts
+          do .rpm para o .deb), então nada do pacote roda como root na instalação."""
+        caminho = os.path.abspath(caminho)
+        if not os.path.isfile(caminho):
+            raise RuntimeError("Arquivo não encontrado.")
+        status = ["-o", "APT::Status-Fd=1", "-o", "Dpkg::Use-Pty=0"]
+        versao = ["--allow-downgrades"] if antiga else []
+        if caminho.lower().endswith(".deb"):
+            cmd = ["pkexec", "apt-get", "install", "-y", "-q", "--no-remove", *versao, *status, caminho]
+        elif caminho.lower().endswith(".rpm"):
+            if not shutil.which("alien"):
+                raise RuntimeError("Para instalar .rpm é preciso o pacote “alien”.")
+            # converte numa pasta temporária do root e instala o .deb gerado
+            script = ('set -e; d=$(mktemp -d); trap \'rm -rf "$d"\' EXIT; cp -- "$1" "$d/"; cd "$d"; '
+                      'alien --to-deb -- *.rpm >&2; '
+                      'apt-get install -y -q --no-remove ' + " ".join(versao + status) + ' ./*.deb')
+            cmd = ["pkexec", "/bin/sh", "-c", script, "sh", caminho]
+        else:
+            raise RuntimeError("Formato não suportado: use .deb ou .rpm.")
+        self._apt_com_progresso(cmd, progresso)
+
+    @staticmethod
+    def converter_arquivo(caminho, saida, scripts=False):
+        """.deb → .rpm ou .rpm → .deb pelo alien (com fakeroot, sem root). Devolve o arquivo gerado."""
+        caminho = os.path.abspath(caminho)
+        para = "--to-rpm" if caminho.lower().endswith(".deb") else "--to-deb"
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd = ["alien", para, "--keep-version"] + (["--scripts"] if scripts else []) + ["--", caminho]
+            if shutil.which("fakeroot"):
+                cmd = ["fakeroot"] + cmd
+            r = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True)
+            gerados = [f for f in os.listdir(tmp) if f.endswith((".rpm", ".deb"))]
+            if r.returncode or not gerados:
+                linhas = [l for l in (r.stderr or r.stdout).splitlines() if l.strip()]
+                raise RuntimeError(linhas[-1] if linhas else "o alien não gerou o pacote")
+            final = os.path.join(saida, gerados[0])
+            shutil.move(os.path.join(tmp, gerados[0]), final)
+            return final
+
+    @staticmethod
+    def versao_disponivel(fonte):
+        """Versão nos repositórios (APT: candidato do apt; Flatpak: última release do AppStream)."""
+        if fonte.tipo == "apt":
+            r = subprocess.run(["apt-cache", "policy", fonte.pacote], capture_output=True, text=True,
+                               env={**os.environ, "LC_ALL": "C"})
+            m = re.search(r"Candidate:\s*(\S+)", r.stdout)
+            return "" if not m or m.group(1) == "(none)" else m.group(1)
+        c = fonte.componente
+        try:
+            rel = c.get_releases_plain().get_entries()
+        except AttributeError:
+            rel = lista_de(c.get_releases())
+        rel = list(rel or [])
+        if rel and rel[0].get_version():
+            return rel[0].get_version()
+        if shutil.which("flatpak") and fonte.remoto:
+            r = subprocess.run(["flatpak", "remote-info", "--system", fonte.remoto, fonte.pacote],
+                               capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+            m = re.search(r"^\s*Version:\s*(\S+)", r.stdout, re.M)
+            if m:
+                return m.group(1)
+        return ""
+
+    @staticmethod
+    def adiados_por_fase():
+        """Pacotes que o apt segura pela liberação gradual do Ubuntu (phased updates)."""
+        r = subprocess.run(["apt-get", "-s", "-q", "-o", "Debug::NoLocking=1", "upgrade"],
+                           capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+        nomes, dentro = set(), False
+        for linha in r.stdout.splitlines():
+            if "due to phasing" in linha:
+                dentro = True
+            elif dentro and linha.startswith(" "):
+                nomes.update(p.split(":")[0] for p in linha.split())
+            else:
+                dentro = False
+        return nomes
+
+    def atualizacoes(self, progresso=None):
+        """[(nome, versão, origem, id, liberação gradual)] do APT e do Flatpak.
+        Atualiza a lista de pacotes antes: sem isso a loja mostrava um cache velho."""
+        REGISTRO("Procurando atualizações", "cmd")
+        lista = []
+        if self.pk:
+            try:
+                self.verificar(self.pk.refresh_cache(False, None, self.callback(None), None))
+            except Exception as e:   # sem rede: segue com o que já tem
+                REGISTRO(f"Lista de pacotes não atualizada: {e}", "aviso")
+            res = self.verificar(self.pk.get_updates(self.bit(PK.FilterEnum.NONE), None, lambda *a: None, None))
+            fase = self.adiados_por_fase()
+            for p in res.get_package_array():
+                lista.append((p.get_name(), p.get_version(), "Sistema", p.get_id(), p.get_name() in fase))
+            if fase:
+                REGISTRO("Em liberação gradual do Ubuntu (o apt sozinho ainda não instala): "
+                         + ", ".join(sorted(fase)), "aviso")
+        if shutil.which("flatpak"):
+            r = subprocess.run(["flatpak", "remote-ls", "--updates", "--app",
+                                "--columns=name,application,version"], capture_output=True, text=True)
+            for linha in r.stdout.splitlines():
+                partes = (linha.split("\t") + ["", "", ""])[:3]
+                if partes[1]:
+                    lista.append((partes[0] or partes[1], partes[2], "Flatpak", partes[1], False))
+        REGISTRO(f"{len(lista)} atualização(ões) encontrada(s)")
+        return lista
+
+    @staticmethod
+    def simular_atualizacao(nomes):
+        """O que o apt faria ao atualizar `nomes` (sem instalar nada): {inst: [(nome, de, para)], remv: [nome]}."""
+        REGISTRO("Simulando a atualização: " + " ".join(nomes), "cmd")
+        r = subprocess.run(["apt-get", "-s", "-q", "-o", "Debug::NoLocking=1",
+                            "-o", "APT::Get::Always-Include-Phased-Updates=true",
+                            "install", "--only-upgrade", *nomes],
+                           capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+        res = {"inst": [], "remv": [], "erro": None}
+        for linha in r.stdout.splitlines():
+            m = re.match(r"^Inst (\S+) (?:\[([^\]]+)\] )?\((\S+)", linha)
+            if m:
+                res["inst"].append((m.group(1), m.group(2) or "", m.group(3)))
+            m = re.match(r"^Remv (\S+)", linha)
+            if m:
+                res["remv"].append(m.group(1))
+        if r.returncode:
+            res["erro"] = (r.stderr.strip().splitlines() or ["o apt recusou a simulação"])[-1]
+        REGISTRO(f"Simulação: {len(res['inst'])} atualizado(s), {len(res['remv'])} removido(s)",
+                 "erro" if res["remv"] or res["erro"] else "ok")
+        return res
+
+    @staticmethod
+    def checagem_plasma(sim):
+        """Avisos do que uma atualização do Plasma mexe nos ajustes do Gurim OS (a partir da simulação)."""
+        avisos = []
+        if sim["erro"]:
+            avisos.append("O apt recusou a simulação: " + sim["erro"])
+        if sim["remv"]:
+            avisos.append("A atualização REMOVERIA: " + ", ".join(sim["remv"]) + ". Não atualize o Plasma agora.")
+        novos = {n: (de, para) for n, de, para in sim["inst"]}
+        if GURIM:
+            if any(n.startswith("kwin") for n in novos):
+                avisos.append("O KWin muda de versão: o desfoque Better Blur DX fica desligado até ser "
+                              "recompilado para o KWin novo (o vidro continua, sem o desfoque extra).")
+            kiri = [n for n in novos if n.startswith(("libkirigami", "qml6-module-org-kde-kirigami"))]
+            try:
+                fix = open("/usr/lib/gurim/kirigami/versao").read().strip()
+            except OSError:
+                fix = ""
+            if kiri and fix:
+                para = novos[kiri[0]][1].split(":")[-1].split("-")[0]
+                if para != fix:
+                    avisos.append(f"O Kirigami vai para {para}; a correção das janelas em branco do Gurim é da "
+                                  f"{fix}. Configurações de widgets podem abrir vazias até sair a correção nova.")
+            if any(n.startswith(("libqt6", "qt6-")) for n in novos):
+                avisos.append("O Qt também muda: temas (Kvantum) e apps do Gurim podem precisar de uma sessão nova.")
+        return avisos
+
+    @staticmethod
+    def _apt_pendente(nome):
+        r = subprocess.run(["apt-cache", "policy", nome], capture_output=True, text=True,
+                           env={**os.environ, "LC_ALL": "C"})
+        inst = re.search(r"Installed:\s*(\S+)", r.stdout)
+        cand = re.search(r"Candidate:\s*(\S+)", r.stdout)
+        return bool(inst and cand and inst.group(1) != "(none)" and inst.group(1) != cand.group(1))
+
+    def atualizar_tudo(self, itens, progresso=None):
+        apt = sorted({i[0] for i in itens if i[2] == "Sistema"})
+        flatpak = [i[3] for i in itens if i[2] == "Flatpak"]
+        if apt:
+            # apt direto (pkexec), com a liberação gradual incluída: o PackageKit pulava esses
+            # pacotes em silêncio e a loja dizia "atualizado" sem ter atualizado nada
+            cmd = ["pkexec", "apt-get", "install", "-y", "-q", "--only-upgrade",
+                   "-o", "APT::Get::Always-Include-Phased-Updates=true",
+                   "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold",
+                   "-o", "APT::Status-Fd=1", "-o", "Dpkg::Use-Pty=0", *apt]
+            parte = (lambda f: progresso(f * (0.8 if flatpak else 1.0))) if progresso else None
+            self._apt_com_progresso(cmd, parte)
+        if flatpak:
+            executar("flatpak", "update", "--noninteractive", "-y")
+        # Confere de verdade: o que continua pendente é falha
+        faltam = [n for n in apt if self._apt_pendente(n)]
+        if flatpak:
+            r = subprocess.run(["flatpak", "remote-ls", "--updates", "--app", "--columns=application"],
+                               capture_output=True, text=True)
+            faltam += [l.strip() for l in r.stdout.splitlines() if l.strip() in flatpak]
+        if faltam:
+            REGISTRO("Continuam sem atualizar: " + ", ".join(faltam), "erro")
+            raise RuntimeError("continuam sem atualizar: " + ", ".join(faltam) + " (detalhes no Log)")
+        REGISTRO(f"Atualização concluída: {len(apt) + len(flatpak)} item(ns)", "ok")
+
+    def atualizar_catalogo(self, progresso=None):
+        REGISTRO("Atualizando o catálogo", "cmd")
+        if self.pk:
+            self.verificar(self.pk.refresh_cache(False, None, self.callback(progresso), None))
+        if shutil.which("flatpak"):
+            subprocess.run(["flatpak", "update", "--appstream", "--noninteractive"], capture_output=True)
+
+    @staticmethod
+    def ativar_flathub(progresso=None):
+        executar("flatpak", "remote-add", "--system", "--if-not-exists", "flathub", FLATHUB)
+        subprocess.run(["flatpak", "update", "--appstream", "--noninteractive", "flathub"], capture_output=True)
+
+    @staticmethod
+    def abrir(fonte):
+        if fonte.tipo == "flatpak":
+            subprocess.Popen(["flatpak", "run", fonte.app_id])
+            return
+        c = fonte.componente
+        lancavel = c.get_launchable(AppStream.LaunchableKind.DESKTOP_ID)
+        entradas = list(lancavel.get_entries()) if lancavel else []
+        entradas.append(fonte.app_id + ".desktop")
+        for e in entradas:
+            try:
+                info = Gio.DesktopAppInfo.new(e)
+            except TypeError:
+                info = None
+            if info:
+                info.launch([], None)
+                return
+        subprocess.Popen([fonte.pacote])
+
+
+# =========================================================================== imagens
+APPIMAGES = os.path.join(GLib.get_user_data_dir(), "appimages")
+ATALHOS = os.path.join(GLib.get_user_data_dir(), "applications")
+
+
+class AppImages:
+    """AppImage sem FUSE: o sistema de arquivos embutido (squashfs) é extraído com o unsquashfs para
+    ~/.local/share/appimages/<id> e o app entra no menu. Nada do arquivo é executado para ler ou
+    extrair; atualização pela informação gravada no próprio AppImage (GitHub ou zsync)."""
+
+    @staticmethod
+    def ler_elf(caminho):
+        """(início do squashfs, informação de atualização). Erro claro se não for um AppImage tipo 2."""
+        with open(caminho, "rb") as f:
+            cab = f.read(64)
+            if cab[:4] != b"\x7fELF":
+                raise ValueError("este arquivo não é um AppImage")
+            if cab[4] != 2:
+                raise ValueError("só AppImage de 64 bits é aceito")
+            num = lambda a, b: int.from_bytes(cab[a:b], "little")  # noqa: E731
+            shoff, shentsize, shnum, shstrndx = num(0x28, 0x30), num(0x3A, 0x3C), num(0x3C, 0x3E), num(0x3E, 0x40)
+            fim = shoff + shentsize * shnum
+            f.seek(shoff)
+            secoes = [f.read(shentsize) for _ in range(shnum)]
+            sec = lambda s: (int.from_bytes(s[0:4], "little"), int.from_bytes(s[0x18:0x20], "little"),  # noqa: E731
+                             int.from_bytes(s[0x20:0x28], "little"))
+            atualizacao = ""
+            if 0 < shstrndx < shnum:
+                _n, off, tam = sec(secoes[shstrndx])
+                f.seek(off)
+                nomes = f.read(min(tam, 65536))
+                for s in secoes:
+                    n, off, tam = sec(s)
+                    if nomes[n:n + 10] == b".upd_info\0":
+                        f.seek(off)
+                        atualizacao = f.read(min(tam, 4096)).split(b"\0")[0].decode("utf-8", "replace").strip()
+            f.seek(fim)
+            if f.read(4) != b"hsqs":
+                raise ValueError("formato de AppImage antigo ou desconhecido (sem squashfs); não dá para "
+                                 "instalar sem FUSE")
+        return fim, atualizacao
+
+    @staticmethod
+    def _id(texto):
+        return re.sub(r"[^A-Za-z0-9._-]+", "-", texto).strip("-.") or "app"
+
+    @staticmethod
+    def _ler_desktop(raiz):
+        achados = sorted(f for f in os.listdir(raiz) if f.endswith(".desktop"))
+        if not achados:
+            raise ValueError("o AppImage não traz o atalho (.desktop) do app")
+        kf = GLib.KeyFile()
+        kf.load_from_file(os.path.join(raiz, achados[0]), GLib.KeyFileFlags.KEEP_TRANSLATIONS)
+        g = "Desktop Entry"
+        def pegar(chave, traduzido=False):
+            try:
+                return kf.get_locale_string(g, chave, None) if traduzido else kf.get_string(g, chave)
+            except GLib.Error:
+                return ""
+        return achados[0][:-8], kf, {"nome": pegar("Name", True), "versao": pegar("X-AppImage-Version"),
+                                     "icone": pegar("Icon"), "exec": pegar("Exec"), "resumo": pegar("Comment", True)}
+
+    def simular(self, caminho):
+        """O que a instalação vai fazer, sem gravar nada fora do cache."""
+        fim, atualizacao = self.ler_elf(caminho)
+        tmp = os.path.join(CACHE, "appimage-previa")
+        shutil.rmtree(tmp, ignore_errors=True)
+        executar("unsquashfs", "-q", "-n", "-f", "-o", str(fim), "-d", tmp, caminho, "*.desktop")
+        try:
+            desk, _kf, info = self._ler_desktop(tmp)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        lista = executar("unsquashfs", "-o", str(fim), "-lls", caminho)
+        tamanho = sum(int(p[2]) for p in (l.split(None, 5) for l in lista.splitlines())
+                      if len(p) > 5 and p[0].startswith("-") and p[2].isdigit())
+        app_id = self._id(desk)
+        info.update(id=app_id, arquivo=os.path.basename(caminho), atualizacao=atualizacao, tamanho=tamanho,
+                    destino=os.path.join(APPIMAGES, app_id), ja_instalado=os.path.isdir(os.path.join(APPIMAGES, app_id)),
+                    eletron="/chrome-sandbox" in lista)
+        return info
+
+    def instalar(self, caminho, progresso=None, mesmo_id=None):
+        fim, atualizacao = self.ler_elf(caminho)
+        os.makedirs(APPIMAGES, exist_ok=True)
+        novo = os.path.join(APPIMAGES, f".novo-{os.getpid()}")
+        shutil.rmtree(novo, ignore_errors=True)
+        REGISTRO(f"$ unsquashfs -o {fim} -d {novo} {caminho}", "cmd")
+        p = subprocess.Popen(["unsquashfs", "-percentage", "-f", "-o", str(fim), "-d", novo, caminho],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        ultimas = []
+        for linha in p.stdout:
+            linha = linha.strip()
+            if linha.isdigit():
+                progresso and progresso(int(linha) / 100 * 0.95)
+            elif linha:
+                ultimas = (ultimas + [linha])[-5:]
+        if p.wait():
+            shutil.rmtree(novo, ignore_errors=True)
+            REGISTRO("\n".join(ultimas), "erro")
+            raise RuntimeError(ultimas[-1] if ultimas else "não foi possível extrair o AppImage")
+        try:
+            desk, kf, info = self._ler_desktop(novo)
+            apprun = os.path.join(novo, "AppRun")
+            if not os.access(apprun, os.X_OK):
+                raise ValueError("o AppImage não traz o AppRun")
+        except Exception:
+            shutil.rmtree(novo, ignore_errors=True)
+            raise
+        app_id = self._id(desk)
+        if mesmo_id and app_id != mesmo_id:     # atualização que tenta virar (ou sobrescrever) outro app
+            shutil.rmtree(novo, ignore_errors=True)
+            raise RuntimeError(f"a versão nova é de outro app ({app_id}, esperado {mesmo_id}); atualização recusada")
+        destino = os.path.join(APPIMAGES, app_id)
+        if os.path.isdir(destino):          # atualização: troca a pasta inteira, a antiga só sai no fim
+            velho = destino + ".velho"
+            shutil.rmtree(velho, ignore_errors=True)
+            os.rename(destino, velho)
+            os.rename(novo, destino)
+            shutil.rmtree(velho, ignore_errors=True)
+        else:
+            os.rename(novo, destino)
+        self._integrar(app_id, destino, kf, info)
+        meta = {"id": app_id, "nome": info["nome"] or app_id, "versao": info["versao"], "resumo": info["resumo"],
+                "arquivo": os.path.basename(caminho), "atualizacao": atualizacao,
+                "icone": self._icone(destino, info["icone"]), "instalado": int(time.time())}
+        with open(os.path.join(APPIMAGES, app_id + ".json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=1)
+        progresso and progresso(1.0)
+        REGISTRO(f"AppImage {meta['nome']} instalado em {destino}")
+        return meta
+
+    @staticmethod
+    def _icone(raiz, nome):
+        if nome:
+            for padrao in (f"{nome}.png", f"{nome}.svg", f"usr/share/icons/hicolor/*/apps/{nome}.png",
+                           f"usr/share/icons/hicolor/scalable/apps/{nome}.svg", f"usr/share/pixmaps/{nome}.*"):
+                achados = sorted(glob.glob(os.path.join(raiz, padrao)), key=len)
+                if achados:
+                    return os.path.realpath(achados[-1])
+        d = os.path.join(raiz, ".DirIcon")
+        return os.path.realpath(d) if os.path.exists(d) else ""
+
+    def _integrar(self, app_id, raiz, kf, info):
+        g = "Desktop Entry"
+        partes = GLib.shell_parse_argv(info["exec"])[1] if info["exec"] else []
+        args = [a for a in partes[1:]]
+        # Electron extraído fica sem o chrome-sandbox com setuid e o Ubuntu restringe os namespaces
+        # sem privilégio: sem isto o app nem abre (é o mesmo que o AppImage faz rodando pelo FUSE).
+        if os.path.exists(os.path.join(raiz, "chrome-sandbox")) and "--no-sandbox" not in args:
+            args.insert(0, "--no-sandbox")
+        kf.set_string(g, "Exec", " ".join([GLib.shell_quote(os.path.join(raiz, "AppRun"))] + args))
+        try:
+            kf.remove_key(g, "TryExec")
+        except GLib.Error:
+            pass
+        icone = self._icone(raiz, info["icone"])
+        if icone:
+            kf.set_string(g, "Icon", icone)
+        kf.set_string(g, "Path", raiz)
+        kf.set_string(g, "X-Gurim-AppImage", app_id)
+        os.makedirs(ATALHOS, exist_ok=True)
+        kf.save_to_file(os.path.join(ATALHOS, f"appimage-{app_id}.desktop"))
+        subprocess.run(["update-desktop-database", "-q", ATALHOS], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    @staticmethod
+    def listar():
+        if not os.path.isdir(APPIMAGES):
+            return []
+        r = []
+        for nome in sorted(os.listdir(APPIMAGES)):
+            if nome.endswith(".json") and os.path.isdir(os.path.join(APPIMAGES, nome[:-5])):
+                try:
+                    r.append(json.load(open(os.path.join(APPIMAGES, nome), encoding="utf-8")))
+                except ValueError:
+                    pass
+        return sorted(r, key=lambda m: m.get("nome", "").lower())
+
+    @staticmethod
+    def remover(app_id):
+        shutil.rmtree(os.path.join(APPIMAGES, app_id), ignore_errors=True)
+        for f in (os.path.join(APPIMAGES, app_id + ".json"), os.path.join(ATALHOS, f"appimage-{app_id}.desktop")):
+            if os.path.exists(f):
+                os.remove(f)
+        subprocess.run(["update-desktop-database", "-q", ATALHOS], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        REGISTRO(f"AppImage {app_id} removido")
+
+    @staticmethod
+    def abrir(meta):
+        raiz = os.path.join(APPIMAGES, meta["id"])
+        args = [os.path.join(raiz, "AppRun")]
+        if os.path.exists(os.path.join(raiz, "chrome-sandbox")):
+            args.append("--no-sandbox")
+        subprocess.Popen(args, cwd=raiz, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+
+    @staticmethod
+    def _baixar_texto(url, limite=65536):
+        req = urllib.request.Request(url, headers={"User-Agent": f"LumeStore/{VERSAO}"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.read(limite).decode("utf-8", "replace"), r.geturl()
+
+    def verificar(self, meta):
+        """{'versao', 'arquivo', 'url', 'tamanho'} da versão nova; None se está em dia;
+        levanta erro se não houver como verificar."""
+        partes = (meta.get("atualizacao") or "").split("|")
+        if partes[0] == "gh-releases-zsync" and len(partes) >= 5:
+            dono, repo, tag, padrao = partes[1:5]
+            api = f"https://api.github.com/repos/{dono}/{repo}/releases/" + \
+                ("latest" if tag == "latest" else "tags/" + urllib.parse.quote(tag))
+            rel = json.loads(self._baixar_texto(api, 2_000_000)[0])
+            alvo = padrao[:-6] if padrao.endswith(".zsync") else padrao
+            for a in rel.get("assets", []):
+                if fnmatch.fnmatch(a.get("name", ""), alvo):
+                    novo = {"versao": (rel.get("tag_name") or "").lstrip("v"), "arquivo": a["name"],
+                            "url": a["browser_download_url"], "tamanho": a.get("size", 0)}
+                    em_dia = a["name"] == meta.get("arquivo") or (novo["versao"] and novo["versao"] == meta.get("versao"))
+                    return None if em_dia else novo
+            raise RuntimeError("a versão nova não tem um AppImage para este computador")
+        if partes[0] == "zsync" and len(partes) >= 2:
+            texto, final = self._baixar_texto(partes[1], 8192)
+            cab = dict(re.findall(r"^([A-Za-z-]+): (.*)$", texto.split("\n\n")[0], re.M))
+            arquivo = cab.get("Filename", "")
+            if not arquivo or not cab.get("URL"):
+                raise RuntimeError("informação de atualização incompleta")
+            if arquivo == meta.get("arquivo"):
+                return None
+            return {"versao": "", "arquivo": arquivo, "url": urllib.parse.urljoin(final, cab["URL"]),
+                    "tamanho": int(cab.get("Length", 0) or 0)}
+        raise RuntimeError("este AppImage não informa onde procurar atualizações")
+
+    def atualizar(self, meta, novo, progresso=None):
+        """Baixa e instala a versão nova. O AppImage não é assinado de forma que dê para conferir aqui,
+        então a atualização fica presa ao que foi aceito na instalação: só por https, e a versão nova
+        tem que ser o mesmo app (mesmo id) e continuar apontando para a mesma origem de atualização.
+        Uma versão que tente trocar a origem (ou virar outro app) é recusada."""
+        if urllib.parse.urlparse(novo["url"]).scheme != "https":
+            raise RuntimeError(f"download recusado: endereço sem https ({novo['url']})")
+        os.makedirs(os.path.join(CACHE, "appimages"), exist_ok=True)
+        arquivo = os.path.join(CACHE, "appimages", os.path.basename(novo["arquivo"]))
+        REGISTRO(f"Baixando {novo['url']}", "cmd")
+        req = urllib.request.Request(novo["url"], headers={"User-Agent": f"LumeStore/{VERSAO}"})
+        with urllib.request.urlopen(req, timeout=60) as r, open(arquivo + ".parcial", "wb") as f:
+            total = int(r.headers.get("Content-Length") or novo.get("tamanho") or 0)
+            feito = 0
+            while bloco := r.read(1 << 20):
+                f.write(bloco)
+                feito += len(bloco)
+                if total and progresso:
+                    progresso(feito / total * 0.5)
+        os.replace(arquivo + ".parcial", arquivo)
+        try:
+            _fim, origem = self.ler_elf(arquivo)
+            if (origem or "") != (meta.get("atualizacao") or ""):
+                raise RuntimeError("a versão nova aponta para outra origem de atualização "
+                                   f"({origem or 'nenhuma'}, antes {meta.get('atualizacao')}); "
+                                   "atualização recusada. Se confiar, instale o arquivo novo à mão.")
+            return self.instalar(arquivo, progresso and (lambda x: progresso(0.5 + x * 0.5)),
+                                 mesmo_id=meta["id"])
+        finally:
+            os.remove(arquivo)       # já extraído: o download não fica ocupando espaço
+
+
+class Imagens:
+    """Baixa e guarda ícones e capturas de tela em ~/.cache/lume-store."""
+
+    def __init__(self):
+        os.makedirs(CACHE, exist_ok=True)
+        self.limite = threading.Semaphore(6)
+
+    def _baixar(self, url):
+        destino = os.path.join(CACHE, hashlib.sha1(url.encode()).hexdigest())
+        if not os.path.exists(destino):
+            with self.limite:
+                req = urllib.request.Request(url, headers={"User-Agent": f"lume-store/{VERSAO}"})
+                with urllib.request.urlopen(req, timeout=20) as r:
+                    dados = r.read(16 << 20)
+            with open(destino + ".tmp", "wb") as f:
+                f.write(dados)
+            os.replace(destino + ".tmp", destino)
+        return destino
+
+    def depois(self, url, callback):
+        def tarefa():
+            try:
+                caminho = self._baixar(url)
+            except Exception:
+                return
+            GLib.idle_add(callback, caminho)
+        threading.Thread(target=tarefa, daemon=True).start()
+
+    @staticmethod
+    def colocar(imagem, caminho, tamanho=0, largura=0, altura=0):
+        try:
+            if largura and altura:   # cabe na caixa (captura em retrato não estoura a galeria)
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(caminho, largura, altura, True)
+            elif largura:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(caminho, largura, -1, True)
+            else:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(caminho, tamanho, tamanho, True)
+            imagem.set_from_pixbuf(pb)
+        except GLib.Error:
+            pass
+        return False
+
+    def icone(self, imagem, fonte, tamanho):
+        """Coloca o ícone do app em `imagem`, baixando se preciso."""
+        stock, remotos = fonte.icone_stock or None, list(fonte.icones_remotos)
+        if fonte.icone_arquivo and os.path.exists(fonte.icone_arquivo):
+            self.colocar(imagem, fonte.icone_arquivo, tamanho)
+            return
+        if fonte.icone_local:
+            self.colocar(imagem, fonte.icone_local, tamanho)
+            return
+        nome = stock if stock and Gtk.IconTheme.get_default().has_icon(stock) else "application-x-executable"
+        imagem.set_from_icon_name(nome, Gtk.IconSize.DIALOG)
+        imagem.set_pixel_size(tamanho)
+        if nome != stock and remotos:
+            url = min(remotos, key=lambda r: abs(r[0] - tamanho))[1]
+            self.depois(url, lambda caminho: self.colocar(imagem, caminho, tamanho))
+
+
+# =========================================================================== interface
+def rotulo(texto="", classe=None, xalign=0.0, wrap=False, linhas=0, selecionavel=False):
+    l = Gtk.Label(label=texto, xalign=xalign)
+    if wrap:
+        l.set_line_wrap(True)
+        l.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    if linhas:
+        l.set_lines(linhas)
+        l.set_ellipsize(Pango.EllipsizeMode.END)
+    for c in (classe or "").split():
+        l.get_style_context().add_class(c)
+    l.set_selectable(selecionavel)
+    return l
+
+
+def titulo(texto, rotulo_mono=None):
+    """Cabeçalho de seção: rótulo mono pequeno (opcional) e título forte."""
+    caixa = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    if rotulo_mono:
+        caixa.pack_start(rotulo(rotulo_mono.upper(), "eyebrow dim-label"), False, False, 0)
+    caixa.pack_start(rotulo(texto, "titulo-secao", wrap=True), False, False, 0)
+    return caixa
+
+
+class Loja(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title=NOME)
+        self.set_default_size(1060, 720)
+        self.set_icon_name(ICONE)
+        self.catalogo = Catalogo()
+        self.acoes = Acoes()
+        self.imagens = Imagens()
+        self.notas = Notas()
+        self.appimages = AppImages()
+        self.appimages_novas = {}        # id -> versão nova encontrada
+        self._timer_slides = 0
+        self.ocupado = False
+        self.historico = []
+        self.pulso = 0
+
+        self.get_style_context().add_class("loja")
+        tela = self.get_screen()
+        # Gurim: apps nossos ficam opacos em azul-marinho (sem compositor por trás: nada de janela
+        # nítida atrás, faixa branca na barra ou rastro). GURIM_APPS_TRANSLUCIDOS=1 volta o vidro.
+        if (not GURIM or os.environ.get("GURIM_APPS_TRANSLUCIDOS") == "1") and tela.get_rgba_visual() is not None and tela.is_composited():
+            self.set_visual(tela.get_rgba_visual())   # vidro: o KWin desfoca o fundo
+        else:
+            self.get_style_context().add_class("opaco")
+        self._aplicar_css()
+
+        # ------------------------------------------------ barra de título
+        barra = Gtk.HeaderBar(show_close_button=True)
+        if AP:
+            AP.preparar(self, barra, "loja")
+        else:
+            self.set_titlebar(barra)
+        # Logo da loja na borda, depois o Voltar e a pesquisa (à esquerda)
+        logo = Gtk.Image.new_from_icon_name(APP_ID, Gtk.IconSize.LARGE_TOOLBAR)
+        logo.set_pixel_size(26)
+        logo.set_tooltip_text(NOME)
+        logo.set_margin_start(4)
+        barra.pack_start(logo)
+        self.voltar = Gtk.Button.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.BUTTON)
+        self.voltar.set_tooltip_text("Voltar")
+        self.voltar.connect("clicked", lambda *_: self.ir_voltar())
+        barra.pack_start(self.voltar)
+        inicio = Gtk.Button.new_from_icon_name("go-home-symbolic", Gtk.IconSize.BUTTON)
+        inicio.set_tooltip_text("Início")
+        inicio.connect("clicked", lambda *_: self.ir_inicio())
+        barra.pack_start(inicio)
+        # Duas pilhas: "abas" (Explorar/Instalados/Atualizações, com botões na barra) e
+        # "paginas" (abas + lista + detalhe, sem botões próprios)
+        self.paginas = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self.abas = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        barra.set_custom_title(Gtk.StackSwitcher(stack=self.abas))
+        self.busca = Gtk.SearchEntry(placeholder_text="Pesquisar aplicativos", width_chars=24)
+        self.busca.connect("activate", lambda *_: self.pesquisar())
+        self._preparar_sugestoes()
+        barra.pack_start(self.busca)
+        menu = Gtk.MenuButton(image=Gtk.Image.new_from_icon_name("open-menu-symbolic", Gtk.IconSize.BUTTON))
+        menu.set_popover(self._menu())
+        barra.pack_end(menu)
+        self.botao_log = Gtk.Button(label="Log", tooltip_text="Ver o que a loja está fazendo, com os erros em destaque")
+        self.botao_log.connect("clicked", lambda *_: self.mostrar_log())
+        barra.pack_end(self.botao_log)
+
+        # ------------------------------------------------ corpo
+        corpo = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        if AP:
+            AP.adicionar(self, corpo)
+        else:
+            self.add(corpo)
+        self.aviso = Gtk.InfoBar(show_close_button=True, no_show_all=True)
+        self.aviso.connect("response", lambda b, *_: b.hide())
+        self.aviso_texto = rotulo(wrap=True)
+        self.aviso.get_content_area().add(self.aviso_texto)
+        corpo.pack_start(self.aviso, False, False, 0)
+        corpo.pack_start(self.paginas, True, True, 0)
+        # Barra de ação: texto à esquerda, porcentagem à direita, barra 0–100% embaixo
+        self.barra_acao = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, no_show_all=True)
+        self.barra_acao.get_style_context().add_class("barra-acao")
+        topo_barra = Gtk.Box(spacing=8)
+        self.acao_texto = rotulo()
+        self.acao_pct = rotulo("", "pct", xalign=1)
+        topo_barra.pack_start(self.acao_texto, True, True, 0)
+        topo_barra.pack_end(self.acao_pct, False, False, 0)
+        self.progresso = Gtk.ProgressBar()
+        self.barra_acao.pack_start(topo_barra, False, False, 0)
+        self.barra_acao.pack_start(self.progresso, False, False, 0)
+        topo_barra.show_all()
+        self.progresso.show()
+        corpo.pack_end(self.barra_acao, False, False, 0)
+
+        self.inicio = self._rolagem()
+        self.abas.add_titled(self.inicio, "inicio", "Explorar")
+        self.pag_gurim = self._rolagem()
+        self.abas.add_titled(self.pag_gurim, "gurim", "Apps Gurim")
+        self.pag_instalados = self._rolagem()
+        self.abas.add_titled(self.pag_instalados, "instalados", "Instalados")
+        self.pag_atualizacoes = self._rolagem()
+        self.abas.add_titled(self.pag_atualizacoes, "atualizacoes", "Atualizações")
+        self.pag_appimage = self._rolagem()
+        self.abas.add_titled(self.pag_appimage, "appimage", "AppImage")
+        self.paginas.add_named(self.abas, "abas")
+        self.pag_lista = self._rolagem()
+        self.paginas.add_named(self.pag_lista, "lista")
+        self.pag_detalhe = self._rolagem()
+        self.paginas.add_named(self.pag_detalhe, "detalhe")
+        self.paginas.add_named(self._montar_log(), "log")
+        self.abas.connect("notify::visible-child-name", self._aba_mudou)
+        self.paginas.connect("notify::visible-child-name",
+                             lambda *_: self.voltar.set_visible(self.paginas.get_visible_child_name() != "abas"))
+
+        self._carregando("Carregando o catálogo…")
+        self.show_all()
+        self.voltar.hide()
+        self.trabalhar(lambda p: self.catalogo.carregar(), self._catalogo_pronto)
+
+    # ------------------------------------------------------------ utilidades de UI
+    def _aplicar_css(self):
+        """Cores do gurim_motor (claro/escuro do sistema, trocando na hora) e o CSS da loja por cima."""
+        if M:
+            M.aplicar(self, CSS_LOJA)
+            M.ao_mudar(lambda escuro: self._cores_do_log())
+            return
+        self._cores = Gtk.CssProvider()
+        tela = Gdk.Screen.get_default()
+        Gtk.StyleContext.add_provider_for_screen(tela, self._cores, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION - 1)
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS_LOJA.encode())
+        Gtk.StyleContext.add_provider_for_screen(tela, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        def reserva(*_):
+            self._cores.load_from_data(css_reserva(self.escuro()).encode())
+            self._cores_do_log()
+        reserva()
+        Gtk.Settings.get_default().connect("notify::gtk-theme-name", lambda *_: GLib.idle_add(reserva))
+
+    def escuro(self):
+        if M:
+            return M.escuro()
+        ok, cor = self.get_style_context().lookup_color("theme_bg_color")
+        return (not ok) or (0.2126 * cor.red + 0.7152 * cor.green + 0.0722 * cor.blue) < 0.5
+
+    def _cores_do_log(self):
+        """As marcas do log (texto colorido) com contraste certo no tema que está valendo."""
+        buf = getattr(self, "log_buf", None)
+        if buf is None:
+            return
+        cores = ({"hora": "#8a93a8", "erro": "#ff8a8a", "aviso": "#ffd46b", "ok": "#7fe7b8", "cmd": "#8db8ff"}
+                 if self.escuro() else
+                 {"hora": "#5d6680", "erro": "#c0392b", "aviso": "#8a5d00", "ok": "#1d7a4f", "cmd": "#1F3F8F"})
+        tabela = buf.get_tag_table()
+        for nome, cor in cores.items():
+            tag = tabela.lookup(nome) or buf.create_tag(nome)
+            tag.set_property("foreground", cor)
+
+    @staticmethod
+    def _rolagem():
+        s = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        caixa = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, margin=24)
+        s.add(caixa)
+        s.caixa = caixa
+        return s
+
+    @staticmethod
+    def _limpar(pagina):
+        for filho in pagina.caixa.get_children():
+            pagina.caixa.remove(filho)
+        pagina.get_vadjustment().set_value(0)
+        return pagina.caixa
+
+    def _carregando(self, texto):
+        caixa = self._limpar(self.inicio)
+        spinner = Gtk.Spinner(active=True, width_request=48, height_request=48, margin_top=120)
+        caixa.pack_start(spinner, False, False, 0)
+        caixa.pack_start(rotulo(texto, "dim-label", xalign=0.5), False, False, 0)
+        caixa.show_all()
+
+    def mensagem(self, texto, tipo=Gtk.MessageType.INFO):
+        self.aviso.set_message_type(tipo)
+        self.aviso_texto.set_text(texto)
+        self.aviso.show_all()
+
+    def _menu(self):
+        pop = Gtk.Popover()
+        caixa = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin=8)
+        itens = [("Instalar pacote local (.deb, .rpm)…", self.pacote_local),
+                 ("Converter pacote (.deb ↔ .rpm)…", self.converter_pacote),
+                 ("Instalar AppImage…", self.instalar_appimage),
+                 ("Atualizar o catálogo", self.atualizar_catalogo),
+                 ("Ativar o Flathub", self.ativar_flathub),
+                 (f"Sobre a {NOME}", self.sobre)]
+        if AP:
+            itens.insert(-1, ("Aparência da janela…", lambda: AP.dialogo(self)))
+        for texto, acao in itens:
+            b = Gtk.ModelButton(text=texto)
+            b.connect("clicked", lambda _b, a=acao: a())
+            caixa.pack_start(b, False, False, 0)
+        caixa.show_all()
+        pop.add(caixa)
+        return pop
+
+    def trabalhar(self, funcao, pronto, texto=None):
+        """Roda `funcao(progresso)` numa thread e chama `pronto(resultado, erro)` na interface."""
+        self.ocupado = True
+        if texto:
+            REGISTRO(texto, "cmd")
+            self.acao_texto.set_text(texto)
+            self.acao_pct.set_text("")
+            self.progresso.set_fraction(0)
+            self.barra_acao.show()
+            self.pulso = GLib.timeout_add(200, self._pulsar)
+
+        def progresso(fracao):
+            GLib.idle_add(self._fracao, fracao)
+
+        def tarefa():
+            try:
+                r = funcao(progresso)
+                GLib.idle_add(self._fim, pronto, r, None)
+            except Exception as e:  # mostra a falha ao usuário em vez de travar a loja
+                REGISTRO(f"Falha: {e or e.__class__.__name__}", "erro")
+                GLib.idle_add(self._fim, pronto, None, str(e) or e.__class__.__name__)
+        threading.Thread(target=tarefa, daemon=True).start()
+
+    def _pulsar(self):
+        self.progresso.pulse()
+        return True
+
+    def _parar_pulso(self):
+        if self.pulso:
+            GLib.source_remove(self.pulso)
+            self.pulso = 0
+
+    def _fracao(self, f):
+        self._parar_pulso()
+        f = max(0.0, min(1.0, f))
+        if f >= self.progresso.get_fraction() or f == 0:   # nunca anda para trás
+            self.progresso.set_fraction(f)
+            self.acao_pct.set_text(f"{round(f * 100)}%")
+
+    def _fim(self, pronto, resultado, erro):
+        self.ocupado = False
+        self._parar_pulso()
+        self.barra_acao.hide()
+        pronto(resultado, erro)
+
+    # ------------------------------------------------------------ navegação
+    def _aba_mudou(self, *_):
+        # Clicar numa aba sai da lista/detalhe e volta para as abas
+        self.historico.clear()
+        self.paginas.set_visible_child_name("abas")
+        nome = self.abas.get_visible_child_name()
+        if nome == "appimage":            # não depende do catálogo
+            self.mostrar_appimages()
+            return
+        if not self.catalogo.apps:
+            return
+        if nome == "gurim":
+            self.mostrar_apps_gurim()
+        elif nome == "instalados":
+            self.mostrar_instalados()
+        elif nome == "atualizacoes" and not self.ocupado:
+            self.mostrar_atualizacoes()
+
+    def ir(self, nome):
+        atual = self.paginas.get_visible_child_name()
+        if atual != nome:
+            self.historico.append(atual)
+        self.paginas.set_visible_child_name(nome)
+
+    def ir_voltar(self):
+        self.paginas.set_visible_child_name(self.historico.pop() if self.historico else "abas")
+
+    def ir_inicio(self):
+        self.historico.clear()
+        self.abas.set_visible_child_name("inicio")
+        self.paginas.set_visible_child_name("abas")
+
+    # ------------------------------------------------------------ início
+    def _catalogo_pronto(self, _r, erro):
+        threading.Thread(target=baixar_indice_capturas_gurim,
+                         kwargs={"ao_atualizar": self._capturas_atualizadas}, daemon=True).start()
+        if erro:
+            self.mensagem(f"Não foi possível ler o catálogo: {erro}", Gtk.MessageType.ERROR)
+        self.mostrar_inicio()
+        if sum(1 for a in self.catalogo.apps.values() if "apt" in a.fontes) < 50:
+            self.mensagem("O catálogo do sistema ainda não foi baixado. Use “Atualizar o catálogo” no "
+                          "menu (precisa de internet) para ver descrições, ícones e capturas de tela.",
+                          Gtk.MessageType.WARNING)
+        elif shutil.which("flatpak") and "flathub" not in self.catalogo.remotos:
+            self.mensagem("O Flathub não está ativado. Ative pelo menu para ver milhares de apps a mais.")
+        if any(m.get("atualizacao") for m in AppImages.listar()):
+            self.verificar_appimages()
+
+    def mostrar_inicio(self):
+        caixa = self._limpar(self.inicio)
+        caixa.pack_start(self._carrossel(), False, False, 0)
+
+        caixa.pack_start(titulo("Categorias", "Explorar"), False, False, 0)
+        grade = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=5,
+                            min_children_per_line=2, column_spacing=10, row_spacing=10, homogeneous=True)
+        for nome, cat, icone in CATEGORIAS:
+            b = Gtk.Button()
+            b.get_style_context().add_class("categoria")
+            linha = Gtk.Box(spacing=10)
+            linha.pack_start(Gtk.Image.new_from_icon_name(icone, Gtk.IconSize.LARGE_TOOLBAR), False, False, 0)
+            linha.pack_start(rotulo(nome), False, False, 0)
+            b.add(linha)
+            b.connect("clicked", lambda _b, n=nome, c=cat: self.mostrar_lista(n, self.catalogo.por_categoria(c)))
+            grade.add(b)
+        caixa.pack_start(grade, False, False, 0)
+
+        selecao = self.catalogo.selecao()
+        if selecao:
+            caixa.pack_start(titulo("Escolhas da equipe", "Seleção"), False, False, 0)
+            caixa.pack_start(self._grade(selecao), False, False, 0)
+        caixa.show_all()
+
+    # ------------------------------------------------------------ banner com slides
+    def _carrossel(self):
+        """Banner principal: a apresentação da loja e os apps em destaque, passando sozinhos
+        a cada 6 s (setas e pontos para navegar)."""
+        if self._timer_slides:
+            GLib.source_remove(self._timer_slides)
+            self._timer_slides = 0
+        pilha = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT,
+                          transition_duration=450, homogeneous=True)
+        pilha.add_named(self._slide_intro(), "0")
+        destaques = self.catalogo.selecao()[:6]
+        for i, app in enumerate(destaques, 1):
+            pilha.add_named(self._slide_app(app), str(i))
+        total = len(destaques) + 1
+        pontos = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+        botoes = []
+
+        def atual():
+            return int(pilha.get_visible_child_name() or 0)
+
+        def ir(n):
+            n %= total
+            pilha.set_visible_child_name(str(n))
+            for j, b in enumerate(botoes):
+                (b.get_style_context().add_class if j == n else b.get_style_context().remove_class)("ativo")
+
+        def avancar():
+            if pilha.get_mapped():   # só passa com o banner na tela
+                ir(atual() + 1)
+            return True
+
+        def reiniciar():
+            if self._timer_slides:
+                GLib.source_remove(self._timer_slides)
+            self._timer_slides = GLib.timeout_add_seconds(6, avancar)
+
+        for j in range(total):
+            b = Gtk.Button(valign=Gtk.Align.CENTER)
+            b.get_style_context().add_class("ponto")
+            b.set_tooltip_text("Apresentação" if j == 0 else destaques[j - 1].nome)
+            b.connect("clicked", lambda _b, n=j: (ir(n), reiniciar()))
+            pontos.pack_start(b, False, False, 0)
+            botoes.append(b)
+        sobre = Gtk.Overlay()
+        sobre.add(pilha)
+        if total > 1:
+            for icone, passo, lado in (("go-previous-symbolic", -1, Gtk.Align.START),
+                                       ("go-next-symbolic", 1, Gtk.Align.END)):
+                seta = Gtk.Button.new_from_icon_name(icone, Gtk.IconSize.BUTTON)
+                seta.get_style_context().add_class("seta")
+                seta.set_halign(lado)
+                seta.set_valign(Gtk.Align.CENTER)
+                seta.set_margin_start(10)
+                seta.set_margin_end(10)
+                seta.connect("clicked", lambda _b, p=passo: (ir(atual() + p), reiniciar()))
+                sobre.add_overlay(seta)
+        caixa = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        caixa.pack_start(sobre, False, False, 0)
+        if total > 1:
+            caixa.pack_start(pontos, False, False, 0)
+            ir(0)
+            reiniciar()
+        return caixa
+
+    def _slide_app(self, app):
+        s = Gtk.Box(spacing=24)
+        for c in ("hero", "slide"):
+            s.get_style_context().add_class(c)
+        s.set_size_request(-1, 230)
+        img = Gtk.Image(valign=Gtk.Align.CENTER)
+        self.imagens.icone(img, app.principal, 96)
+        s.pack_start(img, False, False, 0)
+        textos = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.CENTER)
+        textos.pack_start(rotulo("DESTAQUE", "eyebrow"), False, False, 0)
+        textos.pack_start(rotulo(app.nome, "titulo-hero", wrap=True, linhas=1), False, False, 0)
+        textos.pack_start(rotulo(app.resumo or "", wrap=True, linhas=2), False, False, 0)
+        nota = rotulo("", "nota")
+        textos.pack_start(nota, False, False, 0)
+        self._nota(app, nota)
+        ver = Gtk.Button(label="Ver detalhes", halign=Gtk.Align.START)
+        ver.get_style_context().add_class("suggested-action")
+        ver.connect("clicked", lambda *_: self.mostrar_detalhe(app))
+        textos.pack_start(ver, False, False, 6)
+        s.pack_start(textos, True, True, 0)
+        if do_gurim_os(app.principal):
+            urls = capturas_gurim(app.principal.pacote)
+        else:
+            urls = [] if app.principal.sintetico else capturas_de(app.principal.componente)
+        if urls:
+            quadro = Gtk.Image(width_request=360, height_request=200, valign=Gtk.Align.CENTER)
+            s.pack_end(quadro, False, False, 0)
+            self.imagens.depois(urls[0], lambda caminho, q=quadro: Imagens.colocar(q, caminho, largura=360, altura=200))
+        return s
+
+    def _slide_intro(self):
+        hero = Gtk.Box(spacing=24)
+        for c in ("hero", "slide"):
+            hero.get_style_context().add_class(c)
+        hero.set_size_request(-1, 230)
+        textos = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.CENTER)
+        textos.pack_start(rotulo(f"{NOME.upper()} · CATÁLOGO", "eyebrow"), False, False, 0)
+        textos.pack_start(rotulo("Tudo para o seu Gurim, num lugar só" if GURIM else NOME,
+                                 "titulo-hero", wrap=True), False, False, 0)
+        textos.pack_start(rotulo("Apps do sistema, do Mint e do Flathub, com versão, origem e "
+                                 "remoção em um clique.", wrap=True), False, False, 0)
+        hero.pack_start(textos, True, True, 0)
+        contas = Gtk.Box(spacing=22, valign=Gtk.Align.CENTER)
+        n_sistema = sum(1 for a in self.catalogo.apps.values() if "apt" in a.fontes)
+        n_flatpak = sum(1 for a in self.catalogo.apps.values() if "flatpak" in a.fontes)
+        for numero, legenda in ((n_sistema, "SISTEMA"), (n_flatpak, "FLATPAK"),
+                                (len(self.catalogo.instalados()), "INSTALADOS")):
+            c = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            c.pack_start(rotulo(f"{numero:,}".replace(",", "."), "numero", xalign=1), False, False, 0)
+            c.pack_start(rotulo(legenda, "eyebrow", xalign=1), False, False, 0)
+            contas.pack_start(c, False, False, 0)
+        hero.pack_end(contas, False, False, 0)
+        return hero
+
+    def _nota(self, app, alvo, curta=False):
+        """Preenche `alvo` com as estrelas do app quando a nota chegar (fica oculto sem nota)."""
+        alvo.set_no_show_all(True)
+        alvo.hide()
+        fonte = app.fontes.get("flatpak") or app.principal
+
+        def mostrar(r):
+            if r:
+                alvo.set_text(Notas.estrelas(r[0]) + "  " + (r[1].split(" · ")[0] if curta else r[1]))
+                alvo.set_tooltip_text(r[1])
+                alvo.show()
+            return False
+        self.notas.depois(fonte.app_id, "flatpak" in app.fontes, mostrar)
+
+    def _grade(self, apps):
+        grade = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=4,
+                            min_children_per_line=1, column_spacing=12, row_spacing=12, homogeneous=True,
+                            valign=Gtk.Align.START)
+        for app in apps:
+            grade.add(self._cartao(app))
+        return grade
+
+    def _cartao(self, app):
+        b = Gtk.Button(relief=Gtk.ReliefStyle.NONE)
+        b.get_style_context().add_class("cartao")
+        linha = Gtk.Box(spacing=12)
+        img = Gtk.Image()
+        self.imagens.icone(img, app.principal, 56)
+        linha.pack_start(img, False, False, 0)
+        textos = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, valign=Gtk.Align.CENTER)
+        nome = rotulo(linhas=1)
+        nome.set_markup(f"<b>{GLib.markup_escape_text(app.nome)}</b>")
+        nome.set_max_width_chars(22)
+        textos.pack_start(nome, False, False, 0)
+        resumo = rotulo(app.resumo, "dim-label", wrap=True, linhas=2)
+        resumo.set_max_width_chars(26)   # limita a largura natural: cabem 3–4 cartões por linha
+        textos.pack_start(resumo, False, False, 0)
+        selos = Gtk.Box(spacing=4)
+        for tipo in ("apt", "flatpak"):
+            if tipo in app.fontes:
+                texto = "FLATPAK" if tipo == "flatpak" else ("GURIM" if do_gurim_os(app.fontes[tipo]) else "SISTEMA")
+                selos.pack_start(rotulo(texto, "selo"), False, False, 0)
+        if self.catalogo.instalado(app):
+            selos.pack_start(rotulo("INSTALADO", "selo instalado"), False, False, 0)
+        nota = rotulo("", "nota")
+        selos.pack_end(nota, False, False, 0)
+        self._nota(app, nota, curta=True)
+        textos.pack_start(selos, False, False, 0)
+        linha.pack_start(textos, True, True, 0)
+        b.add(linha)
+        b.set_size_request(230, 92)
+        b.connect("clicked", lambda *_: self.mostrar_detalhe(app))
+        return b
+
+    def apps_gurim(self):
+        return sorted((a for a in self.catalogo.apps.values() if do_gurim_os(a.fontes.get("apt"))),
+                      key=lambda a: a.nome.casefold())
+
+    def mostrar_apps_gurim(self):
+        """Aba "Apps Gurim": só os apps feitos para o Gurim OS (repositório gurim-apt)."""
+        caixa = self._limpar(self.pag_gurim)
+        caixa.pack_start(titulo("Apps Gurim", "Feitos para o Gurim OS"), False, False, 0)
+        apps = self.apps_gurim()
+        if apps:
+            instalados = sum(1 for a in apps if self.catalogo.instalado(a))
+            caixa.pack_start(rotulo(f"{len(apps)} aplicativo(s) do Gurim OS · {instalados} instalado(s). "
+                                    "Atualizam pelo Gurim Update junto com o sistema.", "dim-label", wrap=True),
+                             False, False, 0)
+            caixa.pack_start(self._grade(apps), False, False, 0)
+        else:
+            caixa.pack_start(rotulo("Nenhum app do Gurim OS no catálogo ainda. Use “Atualizar o catálogo” no "
+                                    "menu (precisa de internet e do repositório do Gurim OS ativo).",
+                                    "dim-label", wrap=True), False, False, 0)
+        caixa.show_all()
+
+    def mostrar_lista(self, nome, apps):
+        caixa = self._limpar(self.pag_lista)
+        caixa.pack_start(titulo(nome), False, False, 0)
+        if apps:
+            caixa.pack_start(rotulo(f"{len(apps)} aplicativo(s)", "dim-label"), False, False, 0)
+            caixa.pack_start(self._grade(apps[:300]), False, False, 0)
+        else:
+            caixa.pack_start(rotulo("Nada encontrado.", "dim-label"), False, False, 0)
+        caixa.show_all()
+        self.ir("lista")
+
+    # ------------------------------------------------------------ sugestões da busca
+    POPULARES = ("navegador", "jogos", "editor de imagens", "música", "vídeo", "escritório",
+                 "gravação de tela", "chat", "desenvolvimento", "pdf", "steam", "discord", "obs")
+    BUSCAS = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                          "lume-store", "buscas.json")
+
+    def _preparar_sugestoes(self):
+        """Sugestões enquanto digita: apps do catálogo (mesmo ranking da busca), pesquisas
+        recentes e termos populares. Escolher um app abre a página dele."""
+        self.sugestoes = Gtk.ListStore(str, str, str)   # texto, markup, chave do app ("" = termo)
+        comp = Gtk.EntryCompletion(model=self.sugestoes, minimum_key_length=1)
+        comp.set_match_func(lambda *_: True)            # a lista já vem filtrada e ordenada
+        celula = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END, ypad=3)
+        comp.pack_start(celula, True)
+        comp.add_attribute(celula, "markup", 1)
+        comp.connect("match-selected", self._sugestao_escolhida)
+        self.busca.set_completion(comp)
+        self._tema_das_sugestoes()
+        self._sug_timer = 0
+        self._sug_pausa = False
+        self.busca.connect("changed", self._busca_mudou)
+
+    def _tema_das_sugestoes(self):
+        """O popup de sugestões é uma janela à parte (fora da .loja): ganha a classe .loja-sugestoes
+        para seguir as cores da loja no claro e no escuro."""
+        def achar(w):
+            if isinstance(w, Gtk.TreeView):   # o popup põe um filtro por cima do modelo
+                m = w.get_model()
+                return m is self.sugestoes or (isinstance(m, Gtk.TreeModelFilter) and m.get_model() is self.sugestoes)
+            return isinstance(w, Gtk.Container) and any(achar(f) for f in w.get_children())
+        for j in Gtk.Window.list_toplevels():
+            if j is not self and j.get_type_hint() == Gdk.WindowTypeHint.COMBO and achar(j):
+                j.get_style_context().add_class("loja-sugestoes")
+
+    def _buscas_recentes(self):
+        try:
+            with open(self.BUSCAS, encoding="utf-8") as f:
+                return [t for t in json.load(f) if isinstance(t, str)]
+        except (OSError, ValueError):
+            return []
+
+    def _lembrar_busca(self, termo):
+        recentes = [t for t in self._buscas_recentes() if t.casefold() != termo.casefold()]
+        try:
+            os.makedirs(os.path.dirname(self.BUSCAS), exist_ok=True)
+            with open(self.BUSCAS, "w", encoding="utf-8") as f:
+                json.dump([termo] + recentes[:9], f, ensure_ascii=False)
+        except OSError:
+            pass
+
+    def _busca_mudou(self, *_):
+        if self._sug_pausa:      # texto posto pela própria sugestão escolhida
+            return
+        if self._sug_timer:
+            GLib.source_remove(self._sug_timer)
+        self._sug_timer = GLib.timeout_add(120, self._atualizar_sugestoes)
+
+    def _atualizar_sugestoes(self):
+        self._sug_timer = 0
+        self.sugestoes.clear()
+        termo = self.busca.get_text().strip()
+        if self._sug_pausa or not termo:
+            return False
+        t = termo.casefold()
+        esc = GLib.markup_escape_text
+        vistos = set()
+
+        def termos(lista, simbolo, maximo):
+            n = 0
+            for txt in lista:
+                if n >= maximo:
+                    break
+                if t in txt.casefold() and txt.casefold() != t and txt.casefold() not in vistos:
+                    vistos.add(txt.casefold())
+                    self.sugestoes.append([txt, f"<span alpha='55%'>{simbolo}</span>  {esc(txt)}", ""])
+                    n += 1
+
+        termos(self._buscas_recentes(), "↺", 3)
+        termos(self.POPULARES, "⌕", 3)
+        try:
+            apps = self.catalogo.pesquisar(termo)[:8] if self.catalogo.apps else []
+        except RuntimeError:     # catálogo ainda sendo montado em outra thread
+            apps = []
+        if apps:
+            for app in apps:
+                resumo = esc((app.resumo or "")[:70])
+                self.sugestoes.append([app.nome, f"<b>{esc(app.nome)}</b>  <span alpha='60%'>{resumo}</span>",
+                                       app.chave])
+        self.busca.get_completion().complete()
+        return False
+
+    def _sugestao_escolhida(self, _comp, modelo, it):
+        texto, chave = modelo[it][0], modelo[it][2]
+        self._sug_pausa = True
+        self.busca.set_text(texto)
+        self.busca.set_position(-1)
+        self._sug_pausa = False
+        self.sugestoes.clear()
+        app = self.catalogo.apps.get(chave) if chave else None
+        if app:
+            self._lembrar_busca(texto)
+            self.mostrar_detalhe(app)
+        else:
+            self.pesquisar()
+        return True
+
+    def pesquisar(self):
+        termo = self.busca.get_text().strip()
+        if termo:
+            self._lembrar_busca(termo)
+            self.mostrar_lista(f"Resultados para “{termo}”", self.catalogo.pesquisar(termo))
+
+    # ------------------------------------------------------------ detalhe
+    def _capturas_atualizadas(self):
+        atual = getattr(self, "_detalhe_atual", None)
+        if atual and self.paginas.get_visible_child_name() == "detalhe":
+            self.mostrar_detalhe(*atual)
+        return GLib.SOURCE_REMOVE
+
+    def mostrar_detalhe(self, app, escolhida=None):
+        self._detalhe_atual = (app, escolhida)
+        caixa = self._limpar(self.pag_detalhe)
+        tipo_inst = self.catalogo.instalado(app)
+        fonte = escolhida or (app.fontes.get(tipo_inst) if tipo_inst else app.principal)
+        c = fonte.componente
+
+        topo = Gtk.Box(spacing=20)
+        img = Gtk.Image()
+        self.imagens.icone(img, fonte, 112)
+        topo.pack_start(img, False, False, 0)
+        info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.CENTER)
+        linha_nome = Gtk.Box(spacing=10)
+        linha_nome.pack_start(rotulo(app.nome, "nome-app", wrap=True), False, False, 0)
+        selo_versao = rotulo(versao_legivel(self.catalogo.versao_instalada(fonte)), "versao")
+        selo_versao.set_valign(Gtk.Align.CENTER)
+        linha_nome.pack_start(selo_versao, False, False, 0)
+        info.pack_start(linha_nome, False, False, 0)
+        info.pack_start(rotulo(c.get_summary() or "", "dim-label", wrap=True), False, False, 0)
+        nota = rotulo("", "nota")
+        info.pack_start(nota, False, False, 0)
+        self._nota(app, nota)
+        dev = None if fonte.sintetico else c.get_developer()
+        if dev and dev.get_name():
+            info.pack_start(rotulo(dev.get_name(), "dim-label"), False, False, 0)
+        if len(app.fontes) > 1:
+            origens = Gtk.Box()
+            origens.get_style_context().add_class("linked")
+            grupo = None
+            for tipo, f in app.fontes.items():
+                r = Gtk.RadioButton.new_with_label_from_widget(
+                    grupo, origem_legivel(f))
+                r.set_mode(False)
+                grupo = grupo or r
+                r.set_active(f is fonte)
+                r.connect("toggled", lambda rb, ff=f: rb.get_active() and self._trocar_fonte(app, ff))
+                origens.pack_start(r, False, False, 0)
+            info.pack_start(origens, False, False, 4)
+        else:
+            selo = rotulo(origem_legivel(fonte), "selo")
+            selo.set_halign(Gtk.Align.START)
+            info.pack_start(selo, False, False, 0)
+        topo.pack_start(info, True, True, 0)
+
+        botoes = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        if self.catalogo.instalado(app, fonte.tipo):
+            remover = Gtk.Button(label="Remover")
+            remover.get_style_context().add_class("destructive-action")
+            remover.connect("clicked", lambda *_: self.confirmar_remocao(app, fonte))
+            abrir = Gtk.Button(label="Abrir")
+            abrir.get_style_context().add_class("suggested-action")
+            abrir.connect("clicked", lambda *_: Acoes.abrir(fonte))
+            botoes.pack_start(remover, False, False, 0)
+            botoes.pack_start(abrir, False, False, 0)
+        else:
+            instalar = Gtk.Button(label="Instalar")
+            instalar.get_style_context().add_class("suggested-action")
+            instalar.set_size_request(130, 40)
+            instalar.connect("clicked", lambda *_: self.instalar(app, fonte))
+            botoes.pack_start(instalar, False, False, 0)
+        topo.pack_end(botoes, False, False, 0)
+        caixa.pack_start(topo, False, False, 0)
+
+        capturas = capturas_gurim(fonte.pacote) if do_gurim_os(fonte) else capturas_de(c)
+        if capturas:
+            galeria = Gtk.Box(spacing=12)
+            for url in capturas[:6]:
+                quadro = Gtk.Image(width_request=480, height_request=270)
+                galeria.pack_start(quadro, False, False, 0)
+                self.imagens.depois(url, lambda caminho, q=quadro: Imagens.colocar(q, caminho, largura=480, altura=270))
+            rol = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER, height_request=292)
+            rol.add(galeria)
+            caixa.pack_start(rol, False, False, 0)
+
+        texto = texto_descricao(c.get_description())
+        if texto:
+            caixa.pack_start(titulo("Sobre"), False, False, 0)
+            caixa.pack_start(rotulo(texto, wrap=True, selecionavel=True), False, False, 0)
+
+        detalhes = Gtk.Grid(column_spacing=18, row_spacing=6)
+        instalada = self.catalogo.versao_instalada(fonte)
+        self._versao_disp = rotulo("consultando…", "dim-label", selecionavel=True)
+        linhas = [("Pacote", fonte.pacote if fonte.tipo == "apt" else fonte.app_id),
+                  ("Versão instalada", versao_legivel(instalada) or "não instalado"),
+                  ("Versão disponível", self._versao_disp),
+                  ("Licença", c.get_project_license() or "—"),
+                  ("Origem", fonte.remoto or c.get_origin() or "—")]
+        for i, (k, v) in enumerate(linhas):
+            detalhes.attach(rotulo(k, "dim-label", xalign=1), 0, i, 1, 1)
+            detalhes.attach(v if isinstance(v, Gtk.Widget) else rotulo(v, selecionavel=True, wrap=True),
+                            1, i, 1, 1)
+        site = c.get_url(AppStream.UrlKind.HOMEPAGE)
+        if site:
+            detalhes.attach(rotulo("Site", "dim-label", xalign=1), 0, len(linhas), 1, 1)
+            detalhes.attach(Gtk.LinkButton(uri=site, label=site, halign=Gtk.Align.START), 1, len(linhas), 1, 1)
+        caixa.pack_start(titulo("Informações"), False, False, 0)
+        caixa.pack_start(detalhes, False, False, 0)
+        caixa.show_all()
+        if not selo_versao.get_text():
+            selo_versao.hide()
+        self.ir("detalhe")
+
+        alvo = self._versao_disp
+
+        def consultar():
+            try:
+                v = Acoes.versao_disponivel(fonte)
+            except Exception:
+                v = ""
+            GLib.idle_add(mostrar, v)
+
+        def mostrar(v):
+            v = versao_legivel(v)
+            alvo.set_text(v or "—")
+            if v and instalada and v != versao_legivel(instalada):
+                alvo.set_text(f"{v}  (atualização disponível)")
+            if not selo_versao.get_text() and v:
+                selo_versao.set_text(v)
+                selo_versao.show()
+            return False
+        threading.Thread(target=consultar, daemon=True).start()
+
+    def _trocar_fonte(self, app, fonte):
+        GLib.idle_add(lambda: self.mostrar_detalhe(app, fonte) and False)
+
+    # ------------------------------------------------------------ instalar/remover
+    def instalar(self, app, fonte):
+        if not self.ocupado:
+            self.trabalhar(lambda p: self.acoes.instalar(fonte, p),
+                           lambda r, e: self._depois_acao(app, fonte, e, "instalado"),
+                           f"Instalando {app.nome}…")
+
+    def confirmar_remocao(self, app, fonte):
+        if fonte.tipo == "apt":
+            self.remover_pacote(fonte.pacote, app.nome, lambda e: self._depois_acao(app, fonte, e, "removido"))
+        else:
+            self.remover_flatpak(fonte.app_id, app.nome, lambda e: self._depois_acao(app, fonte, e, "removido"))
+
+    def _perguntar_remocao(self, nome, extra=""):
+        d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                              buttons=Gtk.ButtonsType.NONE, text=f"Remover {nome}?")
+        d.format_secondary_text("O aplicativo sai do sistema. Seus arquivos pessoais continuam onde estão."
+                                + extra)
+        d.add_buttons("Cancelar", Gtk.ResponseType.CANCEL, "Remover", Gtk.ResponseType.OK)
+        d.get_widget_for_response(Gtk.ResponseType.OK).get_style_context().add_class("destructive-action")
+        resposta = d.run()
+        d.destroy()
+        return resposta == Gtk.ResponseType.OK and not self.ocupado
+
+    def remover_pacote(self, pacote, nome, depois):
+        sairiam, criticos = Acoes.simular_remocao(pacote)
+        if criticos:
+            self.mensagem(f"{nome} não pode ser removido pela loja: levaria junto partes essenciais do "
+                          f"sistema ({', '.join(criticos)}).", Gtk.MessageType.WARNING)
+            return
+        outros = [p for p in sairiam if p != pacote]
+        extra = ""
+        if outros:
+            extra = (f"\n\nTambém sai{'em' if len(outros) > 1 else ''} junto: "
+                     + ", ".join(outros[:12]) + ("…" if len(outros) > 12 else ""))
+        if self._perguntar_remocao(nome, extra):
+            self.trabalhar(lambda p: self.acoes.remover_pacote(pacote, p), lambda r, e: depois(e),
+                           f"Removendo {nome}…")
+
+    def remover_flatpak(self, app_id, nome, depois):
+        if self._perguntar_remocao(nome):
+            self.trabalhar(lambda p: self.acoes.remover_flatpak(app_id, p), lambda r, e: depois(e),
+                           f"Removendo {nome}…")
+
+    def _depois_acao(self, app, fonte, erro, feito):
+        if erro:
+            self.mensagem(f"{app.nome}: {erro}", Gtk.MessageType.ERROR)
+        else:
+            self.mensagem(f"{app.nome} foi {feito}.")
+        self.catalogo.atualizar_instalados()
+        if self.paginas.get_visible_child_name() == "detalhe":
+            if self.historico:
+                self.historico.pop()
+            self.mostrar_detalhe(app, fonte)
+
+    # ------------------------------------------------------------ instalados e atualizações
+    def mostrar_instalados(self):
+        caixa = self._limpar(self.pag_instalados)
+        caixa.pack_start(titulo("Instalados"), False, False, 0)
+        caixa.pack_start(rotulo("Carregando…", "dim-label"), False, False, 0)
+        caixa.show_all()
+
+        def ler():   # thread própria: não disputa a barra de progresso com instalações
+            try:
+                self.catalogo.atualizar_instalados()
+                r, e = self.catalogo.apps_do_sistema(), None
+            except Exception as ex:
+                r, e = None, str(ex)
+            GLib.idle_add(self._instalados_prontos, r, e)
+        threading.Thread(target=ler, daemon=True).start()
+
+    def _linha_instalado(self, nome, icone, versao, origem, ao_remover, app=None, fonte_icone=None):
+        linha = Gtk.Box(spacing=12)
+        linha.get_style_context().add_class("linha-app")
+        img = Gtk.Image()
+        if fonte_icone:
+            self.imagens.icone(img, fonte_icone, 40)
+        elif icone and icone.startswith("/") and os.path.exists(icone):
+            Imagens.colocar(img, icone, 40)
+        else:
+            img.set_from_icon_name(icone or "application-x-executable", Gtk.IconSize.DND)
+            img.set_pixel_size(40)
+        linha.pack_start(img, False, False, 0)
+        textos = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+        n = rotulo(linhas=1)
+        n.set_markup(f"<b>{GLib.markup_escape_text(nome)}</b>")
+        textos.pack_start(n, False, False, 0)
+        selos = Gtk.Box(spacing=4)
+        selos.pack_start(rotulo(origem, "selo"), False, False, 0)
+        if versao:
+            selos.pack_start(rotulo(versao_legivel(versao), "versao"), False, False, 0)
+        textos.pack_start(selos, False, False, 0)
+        linha.pack_start(textos, True, True, 0)
+        if app:
+            ver = Gtk.Button(label="Detalhes")
+            ver.connect("clicked", lambda *_: self.mostrar_detalhe(app))
+            linha.pack_start(ver, False, False, 0)
+        remover = Gtk.Button(label="Remover", valign=Gtk.Align.CENTER)
+        remover.get_style_context().add_class("destructive-action")
+        remover.connect("clicked", lambda *_: ao_remover())
+        linha.pack_start(remover, False, False, 0)
+        return linha
+
+    def _instalados_prontos(self, sistema, erro):
+        caixa = self._limpar(self.pag_instalados)
+        caixa.pack_start(titulo("Instalados"), False, False, 0)
+        if erro:
+            caixa.pack_start(rotulo(f"Não foi possível listar: {erro}", wrap=True), False, False, 0)
+            caixa.show_all()
+            return
+        filtro = Gtk.SearchEntry(placeholder_text="Filtrar instalados", width_chars=30, halign=Gtk.Align.START)
+        caixa.pack_start(filtro, False, False, 0)
+        lista = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        lista.get_style_context().add_class("frame")
+        recarregar = lambda e: (self.mensagem(f"Falha ao remover: {e}", Gtk.MessageType.ERROR) if e  # noqa: E731
+                                else self.mensagem("Aplicativo removido."), self.mostrar_instalados())
+        total = 0
+        for app_id, nome, versao, instalacao, origem in sorted(self.catalogo.flatpaks,
+                                                                key=lambda f: (f[1] or f[0]).casefold()):
+            app = self.catalogo.apps.get(chave_de(app_id))
+            fonte = app.fontes.get("flatpak") if app else None
+            rotulo_origem = "Flatpak" + (" · usuário" if instalacao == "user" else "")
+            linha = self._linha_instalado(nome or app_id, app_id, versao, rotulo_origem,
+                                          lambda i=app_id, n=nome or app_id: self.remover_flatpak(i, n, recarregar),
+                                          app, fonte)
+            linha.chave = (nome or app_id).casefold()
+            lista.add(linha)
+            total += 1
+        for pacote, nome, icone, versao, app in sistema or []:
+            linha = self._linha_instalado(nome, icone, versao, f"Sistema · {pacote}",
+                                          lambda pk=pacote, n=nome: self.remover_pacote(pk, n, recarregar), app)
+            linha.chave = f"{nome} {pacote}".casefold()
+            lista.add(linha)
+            total += 1
+        lista.set_filter_func(lambda row: filtro.get_text().casefold() in row.get_child().chave)
+        filtro.connect("search-changed", lambda *_: lista.invalidate_filter())
+        caixa.pack_start(rotulo(f"{total} aplicativo(s) — inclusive os instalados fora da loja", "dim-label"),
+                         False, False, 0)
+        caixa.pack_start(lista, False, False, 0)
+        caixa.show_all()
+
+    def mostrar_atualizacoes(self):
+        caixa = self._limpar(self.pag_atualizacoes)
+        caixa.pack_start(self._topo_atualizacoes(procurando=True), False, False, 0)
+        caixa.pack_start(rotulo("Procurando atualizações…", "dim-label"), False, False, 0)
+        caixa.show_all()
+        self.trabalhar(self.acoes.atualizacoes, self._atualizacoes_prontas)
+
+    def _topo_atualizacoes(self, procurando=False):
+        topo = Gtk.Box(spacing=8)
+        topo.pack_start(titulo("Atualizações"), True, True, 0)
+        if GURIM and shutil.which("gurim-update"):
+            # opcional: o Gurim Update mostra os grupos de risco e instala versões novas do sistema
+            abrir = Gtk.Button(label="Abrir o Gurim Update", valign=Gtk.Align.END,
+                               tooltip_text="Grupos de risco (kernel, NVIDIA, Plasma) e versão nova do sistema")
+            abrir.connect("clicked", lambda *_: subprocess.Popen(["gurim-update"], start_new_session=True))
+            topo.pack_end(abrir, False, False, 0)
+        verificar = Gtk.Button(label="Procurando…" if procurando else "Verificar atualizações",
+                               valign=Gtk.Align.END, sensitive=not procurando,
+                               tooltip_text="Baixa a lista de pacotes de novo e procura atualizações")
+        verificar.connect("clicked", lambda *_: None if self.ocupado else self.mostrar_atualizacoes())
+        topo.pack_end(verificar, False, False, 0)
+        return topo
+
+    def _atualizacoes_prontas(self, itens, erro):
+        caixa = self._limpar(self.pag_atualizacoes)
+        caixa.pack_start(self._topo_atualizacoes(), False, False, 0)
+        if erro:
+            caixa.pack_start(rotulo(f"Não foi possível consultar: {erro}", wrap=True), False, False, 0)
+        elif not itens:
+            caixa.pack_start(rotulo("Tudo em dia.", "dim-label"), False, False, 0)
+        else:
+            topo = Gtk.Box(spacing=12)
+            topo.pack_start(rotulo(f"{len(itens)} atualização(ões) disponível(is)", "dim-label"), True, True, 0)
+            graduais = sum(1 for i in itens if i[4])
+            todas = Gtk.Button(label="Atualizar tudo")
+            todas.get_style_context().add_class("suggested-action")
+            todas.connect("clicked", lambda *_: self.atualizar_tudo(itens))
+            topo.pack_end(todas, False, False, 0)
+            simular = Gtk.Button(label="Simular", tooltip_text="Mostra o que mudaria, sem instalar nada")
+            simular.connect("clicked", lambda *_: self.simular(itens))
+            topo.pack_end(simular, False, False, 0)
+            caixa.pack_start(topo, False, False, 0)
+            plasma = self._do_plasma(itens)
+            if plasma:
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=4, margin_bottom=4)
+                card.get_style_context().add_class("frame")
+                card.set_border_width(10)
+                card.pack_start(rotulo(f"Inclui o Plasma / KDE ({len(plasma)} pacote(s))", wrap=True),
+                                False, False, 0)
+                card.pack_start(rotulo("A área de trabalho inteira muda. Antes de instalar, a loja simula a "
+                                       "atualização e confere o que ela mexe nos ajustes do Gurim (desfoque, "
+                                       "correção do Kirigami, temas). Depois, saia e entre na sessão.",
+                                       "dim-label", wrap=True), False, False, 0)
+                b = Gtk.Button(label="Simular e checar o Plasma", halign=Gtk.Align.START)
+                b.connect("clicked", lambda *_: self.simular([i for i in itens if i[0] in plasma], True))
+                card.pack_start(b, False, False, 0)
+                caixa.pack_start(card, False, False, 0)
+            if graduais:
+                caixa.pack_start(rotulo(
+                    f"{graduais} delas estão em liberação gradual do Ubuntu: o apt sozinho ainda não as instala "
+                    "(“Ainda não atualizando devido ao faseamento”). “Atualizar tudo” instala também essas.",
+                    "dim-label", wrap=True), False, False, 0)
+            lista = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+            lista.get_style_context().add_class("frame")
+            for nome, versao, origem, _id, gradual in sorted(itens, key=lambda i: i[0].casefold()):
+                linha = Gtk.Box(spacing=12, margin=8)
+                linha.pack_start(rotulo(nome), True, True, 0)
+                linha.pack_start(rotulo(versao, "dim-label"), False, False, 0)
+                if gradual:
+                    g = rotulo("LIBERAÇÃO GRADUAL", "selo")
+                    g.set_tooltip_text("O Ubuntu libera esta atualização aos poucos; a loja instala mesmo assim.")
+                    linha.pack_start(g, False, False, 0)
+                linha.pack_start(rotulo(origem, "selo"), False, False, 0)
+                lista.add(linha)
+            caixa.pack_start(lista, False, False, 0)
+        caixa.show_all()
+
+    @staticmethod
+    def _do_plasma(itens):
+        return {i[0] for i in itens if i[2] == "Sistema" and PLASMA.match(i[0])}
+
+    def simular(self, itens, plasma=False):
+        """Simula (apt -s) os itens do sistema e mostra o resultado com a checagem do Plasma."""
+        nomes = sorted({i[0] for i in itens if i[2] == "Sistema"})
+        if self.ocupado:
+            return
+        if not nomes:
+            self.mensagem("Só há atualizações Flatpak: não mexem no sistema.")
+            return
+
+        def tarefa(_p):
+            sim = Acoes.simular_atualizacao(nomes)
+            return sim, Acoes.checagem_plasma(sim)
+
+        def pronto(r, e):
+            if e:
+                self.mensagem(f"Falha na simulação: {e}", Gtk.MessageType.ERROR)
+                return
+            self._mostrar_simulacao(*r, plasma)
+        self.trabalhar(tarefa, pronto, "Simulando a atualização (nada é instalado)…")
+
+    def _mostrar_simulacao(self, sim, avisos, plasma=False, perguntar=False):
+        d = Gtk.Dialog(title="Simulação da atualização", transient_for=self, modal=True)
+        d.set_default_size(640, 480)
+        area = d.get_content_area()
+        area.set_spacing(8)
+        area.set_border_width(14)
+        area.pack_start(titulo("Plasma: simulação e checagem" if plasma else "Simulação", "Nada foi instalado"),
+                        False, False, 0)
+        if avisos:
+            for a in avisos:
+                area.pack_start(rotulo("⚠ " + a, wrap=True), False, False, 0)
+        else:
+            area.pack_start(rotulo("✓ Nenhum problema encontrado: nada é removido e os ajustes do Gurim "
+                                   "continuam valendo.", wrap=True), False, False, 0)
+        texto = "\n".join(f"{n}   {de or 'novo'} → {para}" for n, de, para in sim["inst"])
+        if sim["remv"]:
+            texto += "\n\nREMOVIDOS:\n" + "\n".join(sim["remv"])
+        corpo = rotulo(texto or "Nada a mudar.", "mono", wrap=True, selecionavel=True)
+        corpo.set_valign(Gtk.Align.START)
+        rol = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        rol.add(corpo)
+        area.pack_start(rol, True, True, 0)
+        if perguntar:
+            d.add_buttons("Cancelar", Gtk.ResponseType.CANCEL, "Atualizar mesmo assim", Gtk.ResponseType.OK)
+        else:
+            d.add_button("Fechar", Gtk.ResponseType.CLOSE)
+        d.show_all()
+        resposta = d.run()
+        d.destroy()
+        return resposta == Gtk.ResponseType.OK
+
+    def atualizar_tudo(self, itens):
+        if self.ocupado:
+            return
+        plasma = self._do_plasma(itens)
+        if plasma and not getattr(self, "_plasma_conferido", False):
+            # Plasma no meio: simula e checa antes; remoção bloqueia, aviso pergunta
+            nomes = sorted({i[0] for i in itens if i[2] == "Sistema"})
+
+            def tarefa(_p):
+                sim = Acoes.simular_atualizacao(nomes)
+                return sim, Acoes.checagem_plasma(sim)
+
+            def checado(r, e):
+                if e:
+                    self.mensagem(f"Falha na checagem do Plasma: {e}", Gtk.MessageType.ERROR)
+                    return
+                sim, avisos = r
+                if sim["remv"] or sim["erro"]:
+                    self._mostrar_simulacao(sim, avisos, True)
+                    return
+                if avisos and not self._mostrar_simulacao(sim, avisos, True, perguntar=True):
+                    return
+                self._plasma_conferido = True
+                try:
+                    self.atualizar_tudo(itens)
+                finally:
+                    self._plasma_conferido = False
+            self.trabalhar(tarefa, checado, "Checando a atualização do Plasma…")
+            return
+
+        def pronto(_r, e):
+            self.mensagem(f"Falha ao atualizar: {e}" if e else "Atualizações instaladas e conferidas.",
+                          Gtk.MessageType.ERROR if e else Gtk.MessageType.INFO)
+            self.mostrar_atualizacoes()
+        self.trabalhar(lambda p: self.acoes.atualizar_tudo(itens, p), pronto, "Atualizando…")
+
+    # ------------------------------------------------------------ log em tempo real
+    def _montar_log(self):
+        caixa = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin=24)
+        caixa.get_style_context().add_class("log")
+        topo = Gtk.Box(spacing=8)
+        topo.pack_start(titulo("Log", "Em tempo real"), True, True, 0)
+        self.log_busca = Gtk.SearchEntry(placeholder_text="Destacar no log", valign=Gtk.Align.END)
+        self.log_busca.connect("search-changed", lambda *_: self._destacar(rolar=True))
+        self.log_seguir = Gtk.CheckButton(label="Acompanhar", active=True, valign=Gtk.Align.END,
+                                          tooltip_text="Rolar sozinho até a última linha")
+        so_erros = Gtk.Button(label="Último erro", valign=Gtk.Align.END)
+        so_erros.connect("clicked", lambda *_: self._ir_ultimo_erro())
+        copiar = Gtk.Button(label="Copiar", valign=Gtk.Align.END)
+        copiar.connect("clicked", lambda *_: self._copiar_log())
+        arquivo = Gtk.Button(label="Abrir arquivo", valign=Gtk.Align.END,
+                             tooltip_text=REGISTRO.arquivo)
+        arquivo.connect("clicked", lambda *_: Gio.AppInfo.launch_default_for_uri(
+            GLib.filename_to_uri(REGISTRO.arquivo, None), None))
+        for w in (self.log_busca, self.log_seguir, so_erros, copiar, arquivo):
+            topo.pack_start(w, False, False, 0)
+        caixa.pack_start(topo, False, False, 0)
+        caixa.pack_start(rotulo("Erros em vermelho, avisos em amarelo, comandos em azul. Ao abrir, o último "
+                                "erro já vem selecionado.", "dim-label", wrap=True), False, False, 0)
+
+        self.log_view = Gtk.TextView(editable=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR,
+                                     left_margin=10, right_margin=10, top_margin=8, bottom_margin=8)
+        buf = self.log_buf = self.log_view.get_buffer()
+        buf.create_tag("hora")
+        buf.create_tag("erro", weight=700, paragraph_background="rgba(255,80,80,0.14)")
+        buf.create_tag("aviso")
+        buf.create_tag("ok")
+        buf.create_tag("cmd", weight=700)
+        buf.create_tag("achado", background="#ffe066", foreground="#111111")
+        self._cores_do_log()
+        self.log_fim = buf.create_mark("fim", buf.get_end_iter(), False)
+        rol = Gtk.ScrolledWindow(vexpand=True)
+        rol.add(self.log_view)
+        caixa.pack_start(rol, True, True, 0)
+        with REGISTRO.trava:
+            antigas = list(REGISTRO.linhas)
+            REGISTRO.ouvintes.append(self._log_linha)
+        for item in antigas:
+            self._log_linha(item)
+        return caixa
+
+    def _log_linha(self, item):
+        hora, nivel, texto = item
+        buf = self.log_buf
+        buf.insert_with_tags_by_name(buf.get_end_iter(), hora + "  ", "hora")
+        inicio = buf.get_char_count()
+        if nivel:
+            buf.insert_with_tags_by_name(buf.get_end_iter(), texto + "\n", nivel)
+        else:
+            buf.insert(buf.get_end_iter(), texto + "\n")
+        termo = self.log_busca.get_text()
+        if termo:   # destaque da pesquisa também nas linhas novas
+            it = buf.get_iter_at_offset(inicio)
+            while True:
+                achou = it.forward_search(termo, Gtk.TextSearchFlags.CASE_INSENSITIVE, None)
+                if not achou:
+                    break
+                buf.apply_tag_by_name("achado", *achou)
+                it = achou[1]
+        if buf.get_line_count() > 5000:
+            buf.delete(buf.get_start_iter(), buf.get_iter_at_line(buf.get_line_count() - 5000))
+        if nivel == "erro" and self.paginas.get_visible_child_name() != "log":
+            self.botao_log.get_style_context().add_class("tem-erro")
+        if self.log_seguir.get_active():
+            self.log_view.scroll_mark_onscreen(self.log_fim)
+        return False
+
+    def _destacar(self, rolar=False):
+        buf = self.log_buf
+        buf.remove_tag_by_name("achado", buf.get_start_iter(), buf.get_end_iter())
+        termo = self.log_busca.get_text()
+        if not termo:
+            return
+        it, primeiro = buf.get_start_iter(), None
+        while True:
+            achou = it.forward_search(termo, Gtk.TextSearchFlags.CASE_INSENSITIVE, None)
+            if not achou:
+                break
+            buf.apply_tag_by_name("achado", *achou)
+            primeiro = primeiro or achou[0].copy()
+            it = achou[1]
+        if rolar and primeiro:
+            self.log_seguir.set_active(False)
+            self.log_view.scroll_to_iter(primeiro, 0.1, False, 0, 0)
+
+    def _ir_ultimo_erro(self):
+        """Seleciona (marca) a última linha de erro e rola até ela. False se não houver erro."""
+        buf = self.log_buf
+        tag = buf.get_tag_table().lookup("erro")
+        fim = buf.get_end_iter()
+        if not fim.backward_to_tag_toggle(tag):
+            return False
+        if fim.starts_tag(tag):   # caiu no começo: o fim da marcação está à frente
+            inicio = fim.copy()
+            fim.forward_to_tag_toggle(tag)
+        else:
+            inicio = fim.copy()
+            inicio.backward_to_tag_toggle(tag)
+        fim.backward_char()   # sem a quebra de linha
+        self.log_seguir.set_active(False)
+        buf.select_range(inicio, fim)
+        self.log_view.scroll_to_iter(inicio, 0.2, False, 0, 0)
+        self.log_view.grab_focus()
+        return True
+
+    def _copiar_log(self):
+        buf = self.log_buf
+        texto = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+        Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text(texto, -1)
+        self.mensagem("Log copiado.")
+
+    def mostrar_log(self):
+        self.botao_log.get_style_context().remove_class("tem-erro")
+        self.ir("log")
+        # já abre com a marcação no último erro; sem erro, no fim do log
+        GLib.idle_add(lambda: self._ir_ultimo_erro() or self.log_view.scroll_mark_onscreen(self.log_fim))
+
+    # ------------------------------------------------------------ menu
+    def _recarregar(self):
+        self._carregando("Recarregando o catálogo…")
+        self.ir_inicio()
+        self.trabalhar(lambda p: self.catalogo.carregar(), self._catalogo_pronto)
+
+    def atualizar_catalogo(self):
+        if self.ocupado:
+            return
+
+        def pronto(_r, e):
+            if e:
+                self.mensagem(f"Falha ao atualizar o catálogo: {e}", Gtk.MessageType.ERROR)
+            else:
+                self._recarregar()
+        self.trabalhar(self.acoes.atualizar_catalogo, pronto, "Atualizando o catálogo…")
+
+    def ativar_flathub(self):
+        if self.ocupado:
+            return
+
+        def pronto(_r, e):
+            if e:
+                self.mensagem(f"Falha ao ativar o Flathub: {e}", Gtk.MessageType.ERROR)
+            else:
+                self.mensagem("Flathub ativado.")
+                self._recarregar()
+        self.trabalhar(Acoes.ativar_flathub, pronto, "Ativando o Flathub…")
+
+    def pacote_local(self, caminho=None, direto=False):
+        """direto=True: o .deb/.rpm veio de dois cliques no gerenciador de arquivos. A pergunta aparece na
+        hora, mesmo com a loja carregando o catálogo; confirmada, a instalação entra na fila e começa assim
+        que a loja estiver livre (antes era recusada com "Espere a tarefa atual terminar")."""
+        if not caminho:
+            d = Gtk.FileChooserNative(title="Escolha um pacote", transient_for=self,
+                                      action=Gtk.FileChooserAction.OPEN)
+            filtro = Gtk.FileFilter()
+            filtro.set_name("Pacotes .deb e .rpm")
+            for padrao in ("*.deb", "*.rpm", "*.DEB", "*.RPM"):
+                filtro.add_pattern(padrao)
+            d.add_filter(filtro)
+            if d.run() != Gtk.ResponseType.ACCEPT:
+                return
+            caminho = d.get_filename()
+        if self.ocupado and not direto:
+            self.mensagem("Espere a tarefa atual terminar.", Gtk.MessageType.WARNING)
+            return
+        nome, versao, resumo = os.path.basename(caminho), "", ""
+        if caminho.lower().endswith(".deb"):
+            r = subprocess.run(["dpkg-deb", "-f", caminho, "Package", "Version", "Description"],
+                               capture_output=True, text=True)
+            if r.returncode:
+                self.mensagem("Este arquivo .deb está corrompido ou incompleto.", Gtk.MessageType.ERROR)
+                return
+            campos = dict(re.findall(r"^(\w+): (.*)$", r.stdout, re.M))
+            nome, versao, resumo = campos.get("Package", nome), campos.get("Version", ""), \
+                campos.get("Description", "")
+        instalada = self._versao_instalada(nome) if versao else ""
+        antiga = bool(instalada) and subprocess.run(
+            ["dpkg", "--compare-versions", versao, "lt", instalada]).returncode == 0
+        aviso = "Pacote baixado fora dos repositórios: instale só se confiar em quem o publicou. " \
+                "As dependências vêm dos repositórios do sistema."
+        if caminho.lower().endswith(".rpm"):
+            aviso += " Os scripts de instalação do .rpm não são executados (por segurança); " \
+                     "se o programa depender deles, pode não funcionar."
+        if antiga:
+            aviso = (f"Esta é uma versão ANTIGA ({versao}); a instalada é a {instalada}. Versões antigas "
+                     "podem ter falhas de segurança que já foram corrigidas. Só continue se precisar "
+                     "mesmo voltar a versão.\n\n" + aviso)
+        d = Gtk.MessageDialog(transient_for=self, modal=True,
+                              message_type=Gtk.MessageType.WARNING if antiga else Gtk.MessageType.QUESTION,
+                              buttons=Gtk.ButtonsType.NONE,
+                              text=f"{'Voltar para' if antiga else 'Instalar'} {nome}{' ' + versao if versao else ''}?")
+        d.format_secondary_text((resumo + "\n\n" if resumo else "") + aviso)
+        d.add_buttons("Cancelar", Gtk.ResponseType.CANCEL,
+                      "Instalar a versão antiga" if antiga else "Instalar", Gtk.ResponseType.OK)
+        d.get_widget_for_response(Gtk.ResponseType.OK).get_style_context().add_class(
+            "destructive-action" if antiga else "suggested-action")
+        ok = d.run() == Gtk.ResponseType.OK
+        d.destroy()
+        if not ok:
+            return
+        self._instalar_local(caminho, nome, versao, antiga)
+
+    @staticmethod
+    def _versao_instalada(pacote):
+        r = subprocess.run(["dpkg-query", "-W", "-f=${db:Status-Status} ${Version}", pacote],
+                           capture_output=True, text=True)
+        estado, _, versao = r.stdout.partition(" ")
+        return versao if r.returncode == 0 and estado == "installed" else ""
+
+    def _instalar_local(self, caminho, nome, versao="", antiga=False):
+        if self.ocupado:   # confirmado durante o carregamento: começa assim que a loja ficar livre
+            GLib.timeout_add(300, lambda: self._instalar_local(caminho, nome, versao, antiga) and False)
+            return
+        def pronto(_r, e):
+            self.mensagem(f"Falha ao instalar {nome}: {e}" if e else f"{nome} foi instalado.",
+                          Gtk.MessageType.ERROR if e else Gtk.MessageType.INFO)
+            self.catalogo.atualizar_instalados()
+        self.trabalhar(lambda p: self.acoes.instalar_arquivo(caminho, p, antiga), pronto,
+                       f"Instalando {nome}{' ' + versao if versao else ''}…")
+
+    def converter_pacote(self, caminho=None):
+        """Converte .deb em .rpm (ou .rpm em .deb) pelo alien, numa pasta escolhida (era do GurimDeb)."""
+        if self.ocupado:
+            self.mensagem("Espere a tarefa atual terminar.", Gtk.MessageType.WARNING)
+            return
+        if not shutil.which("alien"):
+            self.mensagem("Para converter pacotes é preciso o pacote “alien”.", Gtk.MessageType.ERROR)
+            return
+        if not caminho:
+            d = Gtk.FileChooserNative(title="Pacote para converter", transient_for=self,
+                                      action=Gtk.FileChooserAction.OPEN)
+            filtro = Gtk.FileFilter()
+            filtro.set_name("Pacotes .deb e .rpm")
+            for padrao in ("*.deb", "*.rpm", "*.DEB", "*.RPM"):
+                filtro.add_pattern(padrao)
+            d.add_filter(filtro)
+            if d.run() != Gtk.ResponseType.ACCEPT:
+                return
+            caminho = d.get_filename()
+        para_rpm = caminho.lower().endswith(".deb")
+        destino = "rpm" if para_rpm else "deb"
+        if para_rpm and not shutil.which("rpmbuild"):
+            self.mensagem("Para gerar .rpm é preciso o pacote “rpm”.", Gtk.MessageType.ERROR)
+            return
+        d = Gtk.Dialog(title="Converter pacote", transient_for=self, modal=True)
+        d.add_buttons("Cancelar", Gtk.ResponseType.CANCEL, f"Converter para .{destino}", Gtk.ResponseType.OK)
+        d.get_widget_for_response(Gtk.ResponseType.OK).get_style_context().add_class("suggested-action")
+        corpo = d.get_content_area()
+        corpo.set_spacing(10)
+        corpo.set_border_width(14)
+        corpo.pack_start(rotulo(os.path.basename(caminho), "titulo-secao"), False, False, 0)
+        corpo.pack_start(rotulo("Pasta onde o pacote convertido será salvo:", "dim-label"), False, False, 0)
+        pasta = Gtk.FileChooserButton(title="Pasta de saída", action=Gtk.FileChooserAction.SELECT_FOLDER)
+        pasta.set_filename(os.path.dirname(os.path.abspath(caminho)))
+        corpo.pack_start(pasta, False, False, 0)
+        scripts = Gtk.CheckButton(label="Incluir os scripts de instalação")
+        corpo.pack_start(scripts, False, False, 0)
+        corpo.pack_start(rotulo("Ative só se você revisou os scripts: eles foram feitos para outra distribuição.",
+                                "dim-label", wrap=True), False, False, 0)
+        d.show_all()
+        ok = d.run() == Gtk.ResponseType.OK
+        saida, com_scripts = pasta.get_filename(), scripts.get_active()
+        d.destroy()
+        if not ok or not saida:
+            return
+
+        def pronto(r, e):
+            self.mensagem(f"Falha ao converter: {e}" if e else f"Pacote salvo em {r}.",
+                          Gtk.MessageType.ERROR if e else Gtk.MessageType.INFO)
+        self.trabalhar(lambda p: Acoes.converter_arquivo(caminho, saida, com_scripts), pronto,
+                       f"Convertendo para .{destino}…")
+
+    # ------------------------------------------------------------ AppImage (sem FUSE)
+    @staticmethod
+    def _tamanho(n):
+        return f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{max(1, round(n / 1e6))} MB"
+
+    @staticmethod
+    def _origem_atualizacao(texto):
+        partes = (texto or "").split("|")
+        if partes[0] == "gh-releases-zsync" and len(partes) >= 3:
+            return f"pelo GitHub ({partes[1]}/{partes[2]})"
+        if partes[0] == "zsync" and len(partes) >= 2:
+            return "pelo site de quem publica (zsync)"
+        return ""
+
+    def mostrar_appimages(self):
+        caixa = self._limpar(self.pag_appimage)
+        topo = Gtk.Box(spacing=8)
+        topo.pack_start(titulo("AppImage", "Sem FUSE"), True, True, 0)
+        instalar = Gtk.Button(label="Instalar AppImage…", valign=Gtk.Align.END)
+        instalar.get_style_context().add_class("suggested-action")
+        instalar.connect("clicked", lambda *_: self.instalar_appimage())
+        procurar = Gtk.Button(label="Procurar atualizações", valign=Gtk.Align.END)
+        procurar.connect("clicked", lambda *_: self.verificar_appimages(avisar=True))
+        topo.pack_end(instalar, False, False, 0)
+        topo.pack_end(procurar, False, False, 0)
+        caixa.pack_start(topo, False, False, 0)
+        caixa.pack_start(rotulo("O AppImage é extraído uma vez e entra no menu como qualquer app: abre sem FUSE e "
+                                "sem montar nada. Antes de instalar ou atualizar, a loja mostra o que vai fazer.",
+                                "dim-label", wrap=True), False, False, 0)
+        apps = AppImages.listar()
+        if not apps:
+            vazio = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            vazio.get_style_context().add_class("bloco")
+            vazio.pack_start(rotulo("Nenhum AppImage instalado.", "titulo-secao"), False, False, 0)
+            vazio.pack_start(rotulo("Use “Instalar AppImage…” ou abra um arquivo .AppImage pelo gerenciador "
+                                    "de arquivos.", "dim-label", wrap=True), False, False, 0)
+            caixa.pack_start(vazio, False, False, 0)
+        for m in apps:
+            caixa.pack_start(self._linha_appimage(m), False, False, 0)
+        caixa.show_all()
+
+    def _linha_appimage(self, m):
+        linha = self._linha_instalado(m.get("nome", m["id"]), m.get("icone"), m.get("versao"), "APPIMAGE",
+                                      lambda: self.remover_appimage(m))
+        posicao = len(linha.get_children()) - 1          # antes do "Remover"
+        novo = self.appimages_novas.get(m["id"])
+        botoes = []
+        if novo:
+            simular = Gtk.Button(label="Simular", valign=Gtk.Align.CENTER,
+                                 tooltip_text="Mostra o que a atualização vai fazer, sem mudar nada")
+            simular.connect("clicked", lambda *_: self.simular_atualizacao_appimage(m))
+            atualizar = Gtk.Button(label=f"Atualizar{' para ' + novo['versao'] if novo.get('versao') else ''}",
+                                   valign=Gtk.Align.CENTER)
+            atualizar.get_style_context().add_class("suggested-action")
+            atualizar.connect("clicked", lambda *_: self.simular_atualizacao_appimage(m))
+            botoes += [simular, atualizar]
+        abrir = Gtk.Button(label="Abrir", valign=Gtk.Align.CENTER)
+        abrir.connect("clicked", lambda *_: AppImages.abrir(m))
+        botoes.append(abrir)
+        for b in botoes:
+            linha.pack_start(b, False, False, 0)
+            linha.reorder_child(b, posicao)
+            posicao += 1
+        return linha
+
+    def instalar_appimage(self, caminho=None):
+        if not caminho:
+            d = Gtk.FileChooserNative(title="Escolha um AppImage", transient_for=self,
+                                      action=Gtk.FileChooserAction.OPEN)
+            filtro = Gtk.FileFilter()
+            filtro.set_name("AppImage")
+            for padrao in ("*.AppImage", "*.appimage", "*.APPIMAGE"):
+                filtro.add_pattern(padrao)
+            d.add_filter(filtro)
+            if d.run() != Gtk.ResponseType.ACCEPT:
+                return
+            caminho = d.get_filename()
+        if self.ocupado:
+            self.mensagem("Espere a tarefa atual terminar.", Gtk.MessageType.WARNING)
+            return
+        if not shutil.which("unsquashfs"):
+            self.mensagem("Falta o pacote squashfs-tools para instalar AppImage.", Gtk.MessageType.ERROR)
+            return
+
+        def lido(info, erro):
+            if erro:
+                self.mensagem(f"Não foi possível ler {os.path.basename(caminho)}: {erro}", Gtk.MessageType.ERROR)
+                return
+            nome = info["nome"] or info["id"]
+            linhas = [f"Vai para {info['destino']} ({self._tamanho(info['tamanho'])} depois de extraído) e entra "
+                      "no menu de aplicativos."]
+            if info["ja_instalado"]:
+                linhas.append("Já está instalado: a versão atual é trocada por esta.")
+            origem = self._origem_atualizacao(info["atualizacao"])
+            linhas.append(f"Atualizações {origem}: a loja avisa quando houver versão nova." if origem else
+                          "Este AppImage não informa onde procurar atualizações: para atualizar, instale um "
+                          "arquivo mais novo.")
+            if info["eletron"]:
+                linhas.append("App Electron: abre com --no-sandbox, como faria rodando o AppImage direto.")
+            linhas.append("Instale só se confiar em quem publicou o arquivo.")
+            d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                                  buttons=Gtk.ButtonsType.NONE,
+                                  text=f"Instalar {nome}{' ' + info['versao'] if info['versao'] else ''}?")
+            d.format_secondary_text("\n\n".join(linhas))
+            d.add_buttons("Cancelar", Gtk.ResponseType.CANCEL, "Instalar", Gtk.ResponseType.OK)
+            d.get_widget_for_response(Gtk.ResponseType.OK).get_style_context().add_class("suggested-action")
+            ok = d.run() == Gtk.ResponseType.OK
+            d.destroy()
+            if ok:
+                self.trabalhar(lambda p: self.appimages.instalar(caminho, p), self._appimage_pronto,
+                               f"Instalando {nome}…")
+        self.trabalhar(lambda _p: self.appimages.simular(caminho), lido, "Lendo o AppImage…")
+
+    def _appimage_pronto(self, meta, erro):
+        if erro:
+            self.mensagem(f"Falha ao instalar o AppImage: {erro}", Gtk.MessageType.ERROR)
+            return
+        self.appimages_novas.pop(meta["id"], None)
+        self.mensagem(f"{meta['nome']} foi instalado e já está no menu de aplicativos.")
+        self.historico.clear()
+        self.paginas.set_visible_child_name("abas")
+        if self.abas.get_visible_child_name() == "appimage":
+            self.mostrar_appimages()
+        else:
+            self.abas.set_visible_child_name("appimage")
+
+    def remover_appimage(self, m):
+        if not self._perguntar_remocao(m.get("nome", m["id"]), " A pasta extraída e o atalho do menu são apagados."):
+            return
+        AppImages.remover(m["id"])
+        self.appimages_novas.pop(m["id"], None)
+        self.mostrar_appimages()
+
+    def verificar_appimages(self, avisar=False):
+        """Procura versões novas em segundo plano (não ocupa a barra de ação)."""
+        def tarefa():
+            novas, falhas = {}, []
+            for m in AppImages.listar():
+                if not m.get("atualizacao"):
+                    continue
+                try:
+                    novo = self.appimages.verificar(m)
+                    if novo:
+                        novas[m["id"]] = novo
+                except Exception as e:  # sem internet ou repositório sumiu: segue com os outros
+                    falhas.append(m.get("nome", m["id"]))
+                    REGISTRO(f"AppImage {m.get('nome', m['id'])}: {e}", "erro")
+            GLib.idle_add(pronto, novas, falhas)
+
+        def pronto(novas, falhas):
+            self.appimages_novas = novas
+            if self.abas.get_visible_child_name() == "appimage":
+                self.mostrar_appimages()
+            nomes = [m.get("nome", m["id"]) for m in AppImages.listar() if m["id"] in novas]
+            if nomes:
+                texto = f"Versão nova de AppImage: {', '.join(nomes)}. Veja na aba AppImage."
+                self.mensagem(texto)
+                n = Gio.Notification.new(NOME)
+                n.set_body(texto)
+                self.get_application().send_notification("appimages", n)
+            elif avisar:
+                self.mensagem("Todos os AppImages estão em dia." +
+                              (f" Não deu para verificar: {', '.join(falhas)}." if falhas else ""),
+                              Gtk.MessageType.WARNING if falhas else Gtk.MessageType.INFO)
+            return False
+        threading.Thread(target=tarefa, daemon=True).start()
+
+    def simular_atualizacao_appimage(self, m):
+        novo = self.appimages_novas.get(m["id"])
+        if not novo or self.ocupado:
+            return
+        nome = m.get("nome", m["id"])
+        linhas = [f"Agora: {m.get('versao') or m.get('arquivo')}",
+                  f"Nova: {novo.get('versao') or novo['arquivo']}",
+                  f"Baixa {novo['arquivo']}" + (f" ({self._tamanho(novo['tamanho'])})" if novo.get("tamanho") else "")
+                  + f" de {urllib.parse.urlparse(novo['url']).netloc}.",
+                  "A pasta do app é trocada inteira; configurações e arquivos pessoais ficam como estão. "
+                  "O arquivo baixado é apagado depois de extraído."]
+        d = Gtk.MessageDialog(transient_for=self, modal=True, message_type=Gtk.MessageType.QUESTION,
+                              buttons=Gtk.ButtonsType.NONE, text=f"Simulação: atualizar {nome}")
+        d.format_secondary_text("\n".join(linhas))
+        d.add_buttons("Fechar", Gtk.ResponseType.CANCEL, "Atualizar", Gtk.ResponseType.OK)
+        d.get_widget_for_response(Gtk.ResponseType.OK).get_style_context().add_class("suggested-action")
+        ok = d.run() == Gtk.ResponseType.OK
+        d.destroy()
+        if ok and not self.ocupado:
+            self.trabalhar(lambda p: self.appimages.atualizar(m, novo, p), self._appimage_pronto,
+                           f"Atualizando {nome}…")
+
+    def sobre(self):
+        d = Gtk.AboutDialog(transient_for=self, modal=True, program_name=NOME, version=VERSAO,
+                            logo_icon_name=ICONE, license_type=Gtk.License.GPL_3_0_ONLY,
+                            website="https://github.com/eritongrnascimento-svg/lume-store",
+                            comments="Loja de aplicativos: APT, Flatpak, AppImage e pacotes locais.",
+                            authors=["Ériton Nascimento"])
+        d.run()
+        d.destroy()
+
+
+class Aplicacao(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_OPEN)
+        self.janela = None
+
+    def do_activate(self):
+        if not self.janela:
+            self.janela = Loja(self)
+        self.janela.present()
+
+    def do_open(self, arquivos, *_):
+        self.do_activate()
+        for f in arquivos:
+            if f.get_path() and f.get_path().lower().endswith(".appimage"):
+                self.janela.instalar_appimage(f.get_path())
+            elif f.get_path():
+                self.janela.pacote_local(f.get_path(), direto=True)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--indexar"]:   # usado pela própria loja: monta o índice e sai
+        montar_indice()
+        sys.exit(0)
+    sys.exit(Aplicacao().run(sys.argv))

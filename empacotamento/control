@@ -1,0 +1,14 @@
+Package: gurim-store
+Version: 0.7.9
+Section: utils
+Priority: optional
+Architecture: all
+Maintainer: Gurim OS <contato@gurimos.cloud>
+Depends: python3 (>= 3.10), python3-gi, squashfs-tools, gir1.2-gtk-3.0, gir1.2-flatpak-1.0, pkexec | policykit-1, gir1.2-appstream-1.0, appstream, gir1.2-packagekitglib-1.0, packagekit, flatpak, apt, python3-apt
+Recommends: alien, fakeroot, rpm
+Replaces: lume-store (<< 0.7.2~)
+Breaks: lume-store (<< 0.7.2~)
+Homepage: https://github.com/eritongrnascimento-svg/gurim-store
+Description: Gurim Store application catalog
+ Browse, find, install and update applications from APT, Flatpak and local
+ Debian, RPM and AppImage packages.
