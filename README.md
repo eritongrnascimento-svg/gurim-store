@@ -12,7 +12,7 @@ On Debian, Ubuntu, or Gurim OS, install the package build tools and the runtime 
 bash empacotar.sh
 ```
 
-The script writes `dist/gurim-store_0.7.9_all.deb`. The binary is distributed through the signed [Gurim APT repository](https://eritongrnascimento-svg.github.io/gurim-apt/).
+The script writes `dist/gurim-store_0.8.1_all.deb`. The binary is distributed through the signed [Gurim APT repository](https://eritongrnascimento-svg.github.io/gurim-apt/).
 
 ## Source layout
 

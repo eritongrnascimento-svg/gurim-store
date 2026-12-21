@@ -1,3 +1,11 @@
+# Changelog
+
+## 0.8.1
+- Align the package metadata version with the signed source release.
+
+## 0.8.0
+- Add branded Gurim Icons package icon to the Store catalog and detail page.
+
 # Gurim Store — histórico de versões
 
 ## 0.7.9

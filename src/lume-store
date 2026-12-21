@@ -53,7 +53,7 @@ try:
 except (ValueError, ImportError):
     PK = None
 
-VERSAO = "0.7.9"
+VERSAO = "0.8.1"
 APP_ID = "io.github.eritongrnascimento_svg.LumeStore"
 CACHE = os.path.join(GLib.get_user_cache_dir(), "lume-store")
 FLATHUB = "https://dl.flathub.org/repo/flathub.flatpakrepo"
@@ -409,7 +409,8 @@ def origem_legivel(fonte):
 
 # Pacotes cujo ícone não tem o nome do pacote (a loja guarda o nome antigo, da Lume Store)
 ICONES_PACOTE = {"gurim-store": APP_ID, "lume-store": APP_ID,
-                 "gurim-effects": "io.github.gurim.Effects"}
+                 "gurim-effects": "io.github.gurim.Effects",
+                 "gurim-icones": "gurim-icones"}
 RESUMOS_GURIM = {"gurim-store": "Loja de apps do Gurim OS: pacotes do sistema, Flatpak e AppImage"}
 # Repositório dos apps do Gurim OS (gurim-apt, no GitHub Pages)
 SITE_GURIM = "eritongrnascimento-svg.github.io"
