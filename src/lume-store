@@ -53,7 +53,7 @@ try:
 except (ValueError, ImportError):
     PK = None
 
-VERSAO = "0.8.0"
+VERSAO = "0.8.1"
 APP_ID = "io.github.eritongrnascimento_svg.LumeStore"
 CACHE = os.path.join(GLib.get_user_cache_dir(), "lume-store")
 FLATHUB = "https://dl.flathub.org/repo/flathub.flatpakrepo"

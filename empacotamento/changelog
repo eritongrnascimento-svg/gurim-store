@@ -1,3 +1,9 @@
+gurim-store (0.8.1) stable; urgency=medium
+
+  * Fix the package control version to match the signed 0.8.1 source.
+
+ -- Gurim OS <contato@gurimos.cloud>  Mon, 21 Dec 2026 17:43:00 +0000
+
 gurim-store (0.8.0) stable; urgency=medium
 
   * Show the Gurim Icons package with its branded icon before installation.

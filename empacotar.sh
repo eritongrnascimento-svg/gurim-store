@@ -2,9 +2,9 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-OUT="$ROOT/dist/gurim-store_0.8.0_all.deb"
+OUT="$ROOT/dist/gurim-store_0.8.1_all.deb"
 mkdir -p "$ROOT/dist"
-STAGE=$(mktemp -d "$ROOT/dist/.gurim-store-0.8.0.XXXXXX")
+STAGE=$(mktemp -d "$ROOT/dist/.gurim-store-0.8.1.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT
 
 install -Dm644 "$ROOT/empacotamento/control" "$STAGE/DEBIAN/control"
@@ -18,7 +18,7 @@ chmod 0644 "$STAGE/usr/share/doc/gurim-store/changelog.gz"
 
 # Preserve a stable source release timestamp so independent package builds
 # produce the same archive bytes.
-find "$STAGE" -exec touch -h -d '@1797873660' {} +
+find "$STAGE" -exec touch -h -d '@1797874980' {} +
 
 dpkg-deb --root-owner-group --build "$STAGE" "$OUT"
 printf 'Pacote criado: %s\n' "$OUT"
