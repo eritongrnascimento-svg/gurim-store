@@ -1,3 +1,8 @@
+# Changelog
+
+## 0.8.0
+- Add branded Gurim Icons package icon to the Store catalog and detail page.
+
 # Gurim Store — histórico de versões
 
 ## 0.7.9

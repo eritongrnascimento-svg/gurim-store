@@ -1,3 +1,9 @@
+gurim-store (0.8.0) stable; urgency=medium
+
+  * Show the Gurim Icons package with its branded icon before installation.
+
+ -- Gurim OS <contato@gurimos.cloud>  Mon, 21 Dec 2026 17:21:00 +0000
+
 gurim-store (0.7.9) stable; urgency=medium
 
   * Refresh catalog screenshots and update open app details when they arrive.
