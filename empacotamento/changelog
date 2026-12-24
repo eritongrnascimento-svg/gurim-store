@@ -1,3 +1,11 @@
+gurim-store (0.8.2) stable; urgency=medium
+
+  * Never let the removal of one Gurim app remove another one.
+  * The shared Gurim base (gurim-comum) no longer offers a Remove button.
+  * Treat gurim-store itself as an essential package, under its current name.
+
+ -- Gurim OS <contato@gurimos.cloud>  Thu, 24 Dec 2026 15:15:00 -0300
+
 gurim-store (0.8.1) stable; urgency=medium
 
   * Fix the package control version to match the signed 0.8.1 source.
