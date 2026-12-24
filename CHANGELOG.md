@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.2
+- Never let the removal of one Gurim app remove another one.
+- The shared Gurim base (`gurim-comum`) no longer offers a Remove button.
+- Treat `gurim-store` itself as an essential package, under its current name.
+
 ## 0.8.1
 - Align the package metadata version with the signed source release.
 

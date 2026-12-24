@@ -53,7 +53,7 @@ try:
 except (ValueError, ImportError):
     PK = None
 
-VERSAO = "0.8.1"
+VERSAO = "0.8.2"
 APP_ID = "io.github.eritongrnascimento_svg.LumeStore"
 CACHE = os.path.join(GLib.get_user_cache_dir(), "lume-store")
 FLATHUB = "https://dl.flathub.org/repo/flathub.flatpakrepo"
@@ -247,7 +247,18 @@ CSS_LOJA = f"""
 # Pacotes que seguram a área de trabalho: a loja não remove nada que leve um deles junto
 CRITICOS = {"plasma-desktop", "plasma-workspace", "kwin-wayland", "kwin-x11", "sddm", "network-manager",
             "systemd", "apt", "dpkg", "packagekit", "sudo", "linux-generic", "grub-common",
-            "pipewire", "wireplumber", "dolphin", "konsole", "systemsettings", "lume-store", "flatpak"}
+            "pipewire", "wireplumber", "dolphin", "konsole", "systemsettings", "lume-store", "gurim-store", "flatpak"}
+# Base usada por todos os aplicativos do Gurim: não é um app, então não tem "Remover"
+BASE_GURIM = {"gurim-comum", "gurim-archive-keyring"}
+# Partes de um único aplicativo (dados): podem sair com ele
+PARTES_GURIM = re.compile(r"^(gurim-recovery-imagem-\d+|gurim-leitor-biblia)$")
+
+
+def apps_gurim_afetados(pacote, sairiam):
+    """Outros aplicativos do Gurim que sairiam com `pacote`: remover um nunca pode levar outro."""
+    return sorted(p for p in set(sairiam) - {pacote}
+                  if (p.startswith("gurim-") or p == "ilha") and not PARTES_GURIM.match(p))
+
 
 
 # Repositórios sem AppStream (Mint e terceiros): o que conta como app
@@ -1115,9 +1126,13 @@ class Acoes:
     def remover_pacote(self, pacote, progresso=None):
         self._exigir_pk()
         ids = self._resolver(pacote, instalado=True)
-        # autoremove=True leva junto só as dependências que ficaram sem uso
+        # autoremove leva junto só as dependências que ficaram sem uso, nunca outro app do Gurim
+        r = subprocess.run(["apt-get", "-s", "-q", "--autoremove", "remove", pacote], capture_output=True, text=True,
+                           env={**os.environ, "LC_ALL": "C"})
+        sobras = [p.split(":")[0] for p in re.findall(r"^Remv (\S+)", r.stdout, re.M)]
+        limpar = r.returncode == 0 and not apps_gurim_afetados(pacote, sobras)
         self.verificar(self.pk.remove_packages(self.bit(PK.TransactionFlagEnum.NONE),
-                                               ids, True, True, None, self.callback(progresso), None))
+                                               ids, True, limpar, None, self.callback(progresso), None))
 
     def remover(self, fonte, progresso=None):
         if fonte.tipo == "apt":
@@ -1132,6 +1147,8 @@ class Acoes:
                            env={**os.environ, "LC_ALL": "C"})
         sairiam = re.findall(r"^Remv (\S+)", r.stdout, re.M)
         sairiam = [p.split(":")[0] for p in sairiam]
+        if r.returncode and not sairiam:   # o APT recusou (pacote protegido): a loja também recusa
+            return sairiam, [pacote]
         criticos = sorted(set(sairiam) & CRITICOS)
         return sairiam, criticos
 
@@ -2433,7 +2450,8 @@ class Loja(Gtk.ApplicationWindow):
             abrir = Gtk.Button(label="Abrir")
             abrir.get_style_context().add_class("suggested-action")
             abrir.connect("clicked", lambda *_: Acoes.abrir(fonte))
-            botoes.pack_start(remover, False, False, 0)
+            if fonte.tipo != "apt" or fonte.pacote not in BASE_GURIM:
+                botoes.pack_start(remover, False, False, 0)
             botoes.pack_start(abrir, False, False, 0)
         else:
             instalar = Gtk.Button(label="Instalar")
@@ -2531,7 +2549,16 @@ class Loja(Gtk.ApplicationWindow):
         return resposta == Gtk.ResponseType.OK and not self.ocupado
 
     def remover_pacote(self, pacote, nome, depois):
+        if pacote in BASE_GURIM:
+            self.mensagem(f"{nome} é a base dos aplicativos do Gurim e não pode ser removido.",
+                          Gtk.MessageType.WARNING)
+            return
         sairiam, criticos = Acoes.simular_remocao(pacote)
+        afetados = apps_gurim_afetados(pacote, sairiam)
+        if afetados:
+            self.mensagem(f"{nome} não pode ser removido: outros aplicativos do Gurim dependem dele "
+                          f"({', '.join(afetados)}).", Gtk.MessageType.WARNING)
+            return
         if criticos:
             self.mensagem(f"{nome} não pode ser removido pela loja: levaria junto partes essenciais do "
                           f"sistema ({', '.join(criticos)}).", Gtk.MessageType.WARNING)
@@ -2603,6 +2630,9 @@ class Loja(Gtk.ApplicationWindow):
             ver = Gtk.Button(label="Detalhes")
             ver.connect("clicked", lambda *_: self.mostrar_detalhe(app))
             linha.pack_start(ver, False, False, 0)
+        if ao_remover is None:
+            linha.pack_start(rotulo("Faz parte do sistema", "dim-label"), False, False, 0)
+            return linha
         remover = Gtk.Button(label="Remover", valign=Gtk.Align.CENTER)
         remover.get_style_context().add_class("destructive-action")
         remover.connect("clicked", lambda *_: ao_remover())
@@ -2636,6 +2666,7 @@ class Loja(Gtk.ApplicationWindow):
             total += 1
         for pacote, nome, icone, versao, app in sistema or []:
             linha = self._linha_instalado(nome, icone, versao, f"Sistema · {pacote}",
+                                          None if pacote in BASE_GURIM else
                                           lambda pk=pacote, n=nome: self.remover_pacote(pk, n, recarregar), app)
             linha.chave = f"{nome} {pacote}".casefold()
             lista.add(linha)
