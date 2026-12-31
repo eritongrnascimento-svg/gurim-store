@@ -53,7 +53,7 @@ try:
 except (ValueError, ImportError):
     PK = None
 
-VERSAO = "0.8.2"
+VERSAO = "0.8.3"
 APP_ID = "io.github.eritongrnascimento_svg.LumeStore"
 CACHE = os.path.join(GLib.get_user_cache_dir(), "lume-store")
 FLATHUB = "https://dl.flathub.org/repo/flathub.flatpakrepo"
@@ -88,7 +88,7 @@ PLASMA = re.compile(r"^(plasma-|kwin|libkwin|libkf6|kf6-|libplasma|kde|libkde|br
                     r"dolphin|konsole|layer-shell-qt|libkdecorations|kdecoration|polkit-kde|"
                     r"xdg-desktop-portal-kde|milou|kglobalacc|kactivit)")
 NOME = "Gurim Store" if GURIM else "Lume Store"
-ICONE = "gurim-logo" if GURIM else APP_ID
+ICONE = "gurim-store" if GURIM else APP_ID
 DESTAQUE, FUNDO = ("#F6B800", "#1F3F8F") if GURIM else ("#8f6cf0", "#2a2160")
 
 CATEGORIAS = [
@@ -419,7 +419,7 @@ def origem_legivel(fonte):
 
 
 # Pacotes cujo ícone não tem o nome do pacote (a loja guarda o nome antigo, da Lume Store)
-ICONES_PACOTE = {"gurim-store": APP_ID, "lume-store": APP_ID,
+ICONES_PACOTE = {"gurim-store": ICONE, "lume-store": ICONE,
                  "gurim-effects": "io.github.gurim.Effects",
                  "gurim-icones": "gurim-icones"}
 RESUMOS_GURIM = {"gurim-store": "Loja de apps do Gurim OS: pacotes do sistema, Flatpak e AppImage"}
@@ -1792,7 +1792,7 @@ class Loja(Gtk.ApplicationWindow):
         else:
             self.set_titlebar(barra)
         # Logo da loja na borda, depois o Voltar e a pesquisa (à esquerda)
-        logo = Gtk.Image.new_from_icon_name(APP_ID, Gtk.IconSize.LARGE_TOOLBAR)
+        logo = Gtk.Image.new_from_icon_name(ICONE, Gtk.IconSize.LARGE_TOOLBAR)
         logo.set_pixel_size(26)
         logo.set_tooltip_text(NOME)
         logo.set_margin_start(4)
