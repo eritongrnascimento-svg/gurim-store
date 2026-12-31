@@ -17,6 +17,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -53,7 +54,7 @@ try:
 except (ValueError, ImportError):
     PK = None
 
-VERSAO = "0.8.4"
+VERSAO = "0.8.5"
 APP_ID = "io.github.eritongrnascimento_svg.LumeStore"
 CACHE = os.path.join(GLib.get_user_cache_dir(), "lume-store")
 FLATHUB = "https://dl.flathub.org/repo/flathub.flatpakrepo"
@@ -207,6 +208,8 @@ CSS_LOJA = f"""
 .loja button:focus {{ outline-color: @m_destaque; }}
 
 /* barra de ação: 0–100%, na cor de destaque, terminando no amarelo da marca */
+.loja infobar > revealer > box {{ background-color: @m_card2; border-bottom: 1px solid @m_linha; }}
+.loja infobar label {{ color: @m_texto; }}
 .barra-acao {{ padding: 10px 16px 12px; background-color: @m_card2; border-top: 1px solid @m_linha; }}
 .barra-acao progressbar trough {{ min-height: 8px; border-radius: 4px; border: none; background-color: @m_linha; }}
 .barra-acao progressbar progress {{ min-height: 8px; border-radius: 4px; border: none;
@@ -303,6 +306,19 @@ def categoria_da_secao(pacote, secao):
 
 
 # =========================================================================== dados
+def conta_de_crianca():
+    """Esta conta é cuidada pelo Gurim Família? Sem o serviço dele, a loja funciona como sempre."""
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(1.5)
+            s.connect("/run/gurim-familia/soquete")
+            s.sendall(b'{"cmd": "meu_estado"}\n')
+            r = json.loads(s.makefile(encoding="utf-8").readline())
+        return bool(r.get("certo", {}).get("ligada")) and shutil.which("gurim-familia") is not None
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 class Fonte:
     """Uma origem de um app (APT ou Flatpak), vinda do índice enxuto em cache de disco: só o que a
     lista, a pesquisa e os cartões usam. O componente AppStream completo (descrição, capturas,
@@ -1830,6 +1846,7 @@ class Loja(Gtk.ApplicationWindow):
             AP.adicionar(self, corpo)
         else:
             self.add(corpo)
+        self._pedidos = set()
         self.aviso = Gtk.InfoBar(show_close_button=True, no_show_all=True)
         self.aviso.connect("response", lambda b, *_: b.hide())
         self.aviso_texto = rotulo(wrap=True)
@@ -1940,7 +1957,9 @@ class Loja(Gtk.ApplicationWindow):
     def mensagem(self, texto, tipo=Gtk.MessageType.INFO):
         self.aviso.set_message_type(tipo)
         self.aviso_texto.set_text(texto)
-        self.aviso.show_all()
+        # show_all() não faz nada num widget com no_show_all: sem estas duas linhas a mensagem nunca aparecia
+        self.aviso_texto.show()
+        self.aviso.show()
 
     def _menu(self):
         pop = Gtk.Popover()
@@ -1981,7 +2000,10 @@ class Loja(Gtk.ApplicationWindow):
                 GLib.idle_add(self._fim, pronto, r, None)
             except Exception as e:  # mostra a falha ao usuário em vez de travar a loja
                 REGISTRO(f"Falha: {e or e.__class__.__name__}", "erro")
-                GLib.idle_add(self._fim, pronto, None, str(e) or e.__class__.__name__)
+                erro = str(e) or e.__class__.__name__
+                if "Failed to obtain authentication" in erro or "not allowed for user" in erro:
+                    erro = "senha não confirmada; nada foi mudado."
+                GLib.idle_add(self._fim, pronto, None, erro)
         threading.Thread(target=tarefa, daemon=True).start()
 
     def _pulsar(self):
@@ -2457,7 +2479,7 @@ class Loja(Gtk.ApplicationWindow):
                 botoes.pack_start(remover, False, False, 0)
             botoes.pack_start(abrir, False, False, 0)
         else:
-            instalar = Gtk.Button(label="Instalar")
+            instalar = Gtk.Button(label="Pedir autorização" if conta_de_crianca() else "Instalar")
             instalar.get_style_context().add_class("suggested-action")
             instalar.set_size_request(130, 40)
             instalar.connect("clicked", lambda *_: self.instalar(app, fonte))
@@ -2528,7 +2550,49 @@ class Loja(Gtk.ApplicationWindow):
         GLib.idle_add(lambda: self.mostrar_detalhe(app, fonte) and False)
 
     # ------------------------------------------------------------ instalar/remover
+    def pedir_ao_responsavel(self, app, fonte):
+        """Na conta da criança a loja não instala: abre o pedido do Gurim Família."""
+        ref = f"apt:{fonte.pacote}" if fonte.tipo == "apt" else fonte.app_id
+        try:
+            subprocess.Popen(["gurim-familia", "--pedir-app", ref, app.nome], stdin=subprocess.DEVNULL, start_new_session=True)
+        except OSError as e:
+            self.mensagem(f"Não consegui abrir o pedido: {e.strerror}.", Gtk.MessageType.ERROR)
+            return
+        if fonte.id in self._pedidos:
+            return
+        self._pedidos.add(fonte.id)
+        voltas = [720]                       # quem instala é o Gurim Família: olha a cada 5 s, por até 1 hora
+
+        def chegou():
+            pronto = self._versao_instalada(fonte.pacote) if fonte.tipo == "apt" else \
+                os.path.exists(f"/var/lib/flatpak/app/{fonte.app_id}/current")
+            voltas[0] -= 1
+            if not pronto and voltas[0] > 0:
+                return True
+            self._pedidos.discard(fonte.id)
+            if pronto:
+                aberta = self._detalhe_atual and self._detalhe_atual[0] is app
+                self.catalogo.atualizar_instalados()
+                self.mensagem(f"{app.nome} foi instalado.")
+                if aberta and self.paginas.get_visible_child_name() == "detalhe":
+                    if self.historico:
+                        self.historico.pop()
+                    self.mostrar_detalhe(app, fonte)
+            return False
+        GLib.timeout_add_seconds(5, chegou)
+
+    def _arquivo_barrado(self):
+        """Arquivo baixado não tem como ser conferido pelo responsável daqui: a conta da criança não instala."""
+        if conta_de_crianca():
+            self.mensagem("Nesta conta, arquivos baixados não podem ser instalados. Procure o aplicativo na loja e peça "
+                          "autorização, ou fale com o seu responsável.", Gtk.MessageType.WARNING)
+            return True
+        return False
+
     def instalar(self, app, fonte):
+        if conta_de_crianca():
+            self.pedir_ao_responsavel(app, fonte)
+            return
         if not self.ocupado:
             self.trabalhar(lambda p: self.acoes.instalar(fonte, p),
                            lambda r, e: self._depois_acao(app, fonte, e, "instalado"),
@@ -3003,6 +3067,8 @@ class Loja(Gtk.ApplicationWindow):
         """direto=True: o .deb/.rpm veio de dois cliques no gerenciador de arquivos. A pergunta aparece na
         hora, mesmo com a loja carregando o catálogo; confirmada, a instalação entra na fila e começa assim
         que a loja estiver livre (antes era recusada com "Espere a tarefa atual terminar")."""
+        if self._arquivo_barrado():
+            return
         if not caminho:
             d = Gtk.FileChooserNative(title="Escolha um pacote", transient_for=self,
                                       action=Gtk.FileChooserAction.OPEN)
@@ -3190,6 +3256,8 @@ class Loja(Gtk.ApplicationWindow):
         return linha
 
     def instalar_appimage(self, caminho=None):
+        if self._arquivo_barrado():
+            return
         if not caminho:
             d = Gtk.FileChooserNative(title="Escolha um AppImage", transient_for=self,
                                       action=Gtk.FileChooserAction.OPEN)
