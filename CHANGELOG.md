@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.8.4
+- Show the real icon of Gurim apps that are not installed yet.
+
 ## 0.8.2
 - Never let the removal of one Gurim app remove another one.
 - The shared Gurim base (`gurim-comum`) no longer offers a Remove button.
