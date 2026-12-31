@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.5
+- Store messages (errors, installed, removed) are shown again.
+- On a child account managed by Gurim Família, installing asks the guardian for permission.
+
 ## 0.8.4
 - Show the real icon of Gurim apps that are not installed yet.
 
